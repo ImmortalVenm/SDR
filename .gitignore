@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+venv/
+build/
+dist/
+packaging/windows/version_info.txt
+.pytest_cache/
+*.AppImage
+*.deb
+*.exe

@@ -1,0 +1,21 @@
+<?xml version="1.0"?>
+<ArrayOfMemoryEntry xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <MemoryEntry>
+    <IsFavourite>true</IsFavourite>
+    <Name>NOAA Weather</Name>
+    <GroupName>Weather</GroupName>
+    <Frequency>162550000</Frequency>
+    <DetectorType>NFM</DetectorType>
+    <Shift>0</Shift>
+    <FilterBandwidth>12500</FilterBandwidth>
+  </MemoryEntry>
+  <MemoryEntry>
+    <IsFavourite>false</IsFavourite>
+    <Name>Tower</Name>
+    <GroupName>Air</GroupName>
+    <Frequency>119250000</Frequency>
+    <DetectorType>AM</DetectorType>
+    <Shift>0</Shift>
+    <FilterBandwidth>8330</FilterBandwidth>
+  </MemoryEntry>
+</ArrayOfMemoryEntry>

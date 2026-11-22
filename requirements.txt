@@ -1,0 +1,9 @@
+numpy>=1.24
+scipy>=1.10
+PyQt6>=6.5
+pyqtgraph>=0.13.3
+sounddevice>=0.4.6
+pyrtlsdr>=0.2.93
+# Bundled librtlsdr + libusb for every platform. Distro librtlsdr builds lack
+# rtlsdr_set_dithering, which current pyrtlsdr calls, so Start fails without this.
+pyrtlsdrlib>=0.0.2

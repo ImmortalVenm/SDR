@@ -1,0 +1,596 @@
+"""IQ sample sources: local RTL-SDR, rtl_tcp network server, IQ WAV file, and a built-in simulator.
+
+All sources deliver complex64 blocks scaled to roughly +/-1.0 from read().
+"""
+from __future__ import annotations
+
+import os
+import queue
+import re
+import socket
+import struct
+import sys
+import threading
+import time
+
+import numpy as np
+
+# Standard R820T/R820T2/R828D gain table (dB) — used for rtl_tcp and as a fallback.
+R820T_GAINS = [0.0, 0.9, 1.4, 2.7, 3.7, 7.7, 8.7, 12.5, 14.4, 15.7, 16.6, 19.7, 20.7, 22.9,
+               25.4, 28.0, 29.7, 32.8, 33.8, 36.4, 37.2, 38.6, 40.2, 42.1, 43.4, 43.9, 44.5,
+               48.0, 49.6]
+
+_LUT = ((np.arange(256, dtype=np.float32) - 127.4) / 128.0)
+
+
+def u8_to_iq(buf: bytes) -> np.ndarray:
+    a = _LUT[np.frombuffer(buf, dtype=np.uint8)]
+    return (a[0::2] + 1j * a[1::2]).astype(np.complex64)
+
+
+class SourceError(Exception):
+    pass
+
+
+def explain_rtlsdr_error(e, index=0):
+    """Turn a librtlsdr/libusb error into advice the user can act on."""
+    raw = str(e)
+    low = raw.lower()
+    win = sys.platform == "win32"
+    if "no devices" in low or "device count" in low or ("index" in low and "not found" in low):
+        lead = "No RTL-SDR dongle was found."
+        tips = ["Check the dongle is plugged in (try another USB port or a different cable/extension)."]
+        if win:
+            tips.append("If it is plugged in, Windows may not have the WinUSB driver for it yet: run Zadig "
+                        "(Start menu > Skywave SDR > RTL-SDR USB driver setup).")
+    else:
+        lead = f"The RTL-SDR dongle (device #{index}) was found but could not be opened."
+        if win:
+            tips = ["Most likely the WinUSB driver is not installed for this USB port. Run Zadig "
+                    "(Start menu > Skywave SDR > RTL-SDR USB driver setup): Options > List All Devices > "
+                    "'Bulk-In, Interface (Interface 0)' > WinUSB > Replace Driver. Each USB port needs this once.",
+                    "Close any other program using the dongle (SDR#, SDR++, HDSDR, rtl_tcp, dump1090, "
+                    "or a second copy of Skywave).",
+                    "Unplug the dongle, wait 5 seconds, plug it back in and try again."]
+        else:
+            tips = ["Close any other program using the dongle (dump1090, rtl_tcp, gqrx, SDR++, another Skywave).",
+                    "The DVB-T TV driver may have claimed it: sudo modprobe -r dvb_usb_rtl28xxu "
+                    "(see the manual, section 3).",
+                    "Permission denied? Install the Skywave .deb or the rtl-sdr package, then replug the dongle."]
+    return lead + "\n\n" + "\n".join(f"• {t}" for t in tips) + \
+        "\n\nYou can keep using Skywave with Radio > Source > Simulator meanwhile." + f"\n\nDetails: {raw}"
+
+
+class Source:
+    name = "source"
+    tunable = True
+    realtime = True
+
+    def __init__(self):
+        self.sample_rate = 2_400_000
+        self.center_freq = 100_000_000
+        self.gain = None  # None = auto
+        self.ppm = 0
+        self.q = queue.Queue(maxsize=96)
+        self.dropped = 0
+
+    def block_size(self):
+        # ~30 blocks per second, multiple of 16384 bytes for librtlsdr
+        n = int(self.sample_rate / 30)
+        return max(16384, (n // 8192) * 8192)
+
+    # lifecycle
+    def open(self):
+        pass
+
+    def close(self):
+        pass
+
+    # control
+    def set_sample_rate(self, fs):
+        self.sample_rate = int(fs)
+
+    def set_center_freq(self, f):
+        self.center_freq = int(f)
+
+    def set_gain(self, gain_db):
+        self.gain = gain_db
+
+    def set_ppm(self, ppm):
+        self.ppm = int(ppm)
+
+    def gains(self):
+        return R820T_GAINS
+
+    def _put(self, item):
+        try:
+            self.q.put_nowait(item)
+        except queue.Full:
+            self.dropped += 1
+            try:
+                self.q.get_nowait()
+            except queue.Empty:
+                pass
+            self.q.put_nowait(item)
+
+    def flush(self):
+        try:
+            while True:
+                self.q.get_nowait()
+        except queue.Empty:
+            pass
+
+    def read(self, timeout=0.5):
+        item = self.q.get(timeout=timeout)
+        if isinstance(item, Exception):
+            raise item
+        if isinstance(item, (bytes, bytearray)):
+            return u8_to_iq(item)
+        return item
+
+
+# ---------------------------------------------------------------------------
+class RtlSdrSource(Source):
+    """Local USB RTL-SDR dongle via pyrtlsdr (librtlsdr), read asynchronously."""
+    name = "RTL-SDR (USB)"
+
+    def __init__(self, device_index=0, bias_tee=False):
+        super().__init__()
+        self.device_index = device_index
+        self.bias_tee = bias_tee
+        self.sdr = None
+        self._thread = None
+        self._lock = threading.Lock()
+
+    def open(self):
+        try:
+            from rtlsdr import RtlSdr
+        except Exception as e:  # pragma: no cover - depends on system lib
+            raise SourceError(
+                "The RTL-SDR driver library (librtlsdr) could not be loaded.\n\n"
+                + ("Reinstall Skywave, or if running from source: pip install \"pyrtlsdr[lib]\""
+                   if sys.platform == "win32" else
+                   "Install it with:  sudo apt install librtlsdr0\n(or reinstall the Skywave .deb)")
+                + f"\n\nDetails: {e}")
+        try:
+            self.sdr = RtlSdr(device_index=self.device_index)
+            self.sdr.sample_rate = self.sample_rate
+            self.sdr.center_freq = self.center_freq
+            self._apply_gain()
+            if self.ppm:
+                try:
+                    self.sdr.freq_correction = self.ppm
+                except Exception:
+                    pass
+            if self.bias_tee:
+                try:
+                    self.sdr.set_bias_tee(True)
+                except Exception:
+                    pass
+        except Exception as e:
+            if self.sdr is not None:
+                try:
+                    self.sdr.close()
+                except Exception:
+                    pass
+                self.sdr = None
+            raise SourceError(explain_rtlsdr_error(e, self.device_index))
+        self._thread = threading.Thread(target=self._reader, daemon=True, name="rtlsdr-reader")
+        self._thread.start()
+
+    def _reader(self):
+        try:
+            self.sdr.read_bytes_async(lambda buf, ctx: self._put(bytes(buf)), self.block_size() * 2)
+        except Exception as e:
+            self._put(SourceError(f"RTL-SDR read failed: {e}"))
+
+    def close(self):
+        if self.sdr is not None:
+            try:
+                self.sdr.cancel_read_async()
+            except Exception:
+                pass
+            if self._thread:
+                self._thread.join(timeout=2)
+            try:
+                self.sdr.close()
+            except Exception:
+                pass
+        self.sdr = None
+
+    def set_center_freq(self, f):
+        super().set_center_freq(f)
+        if self.sdr is not None:
+            with self._lock:
+                self.sdr.center_freq = int(f)
+
+    def set_sample_rate(self, fs):
+        super().set_sample_rate(fs)
+        if self.sdr is not None:
+            with self._lock:
+                self.sdr.sample_rate = int(fs)
+
+    def _apply_gain(self):
+        if self.sdr is None:
+            return
+        if self.gain is None:
+            self.sdr.gain = "auto"
+        else:
+            self.sdr.gain = float(self.gain)
+
+    def set_gain(self, gain_db):
+        super().set_gain(gain_db)
+        with self._lock:
+            self._apply_gain()
+
+    def set_ppm(self, ppm):
+        super().set_ppm(ppm)
+        if self.sdr is not None and ppm:
+            with self._lock:
+                try:
+                    self.sdr.freq_correction = int(ppm)
+                except Exception:
+                    pass
+
+    def gains(self):
+        if self.sdr is not None:
+            try:
+                g = [x / 10 if x > 100 else x for x in self.sdr.valid_gains_db]
+                if g:
+                    return sorted(g)
+            except Exception:
+                pass
+        return R820T_GAINS
+
+
+# ---------------------------------------------------------------------------
+class RtlTcpSource(Source):
+    """Network client for rtl_tcp (run `rtl_tcp -a <LAN IP>` on the machine with the dongle)."""
+    name = "rtl_tcp (network)"
+
+    CMD_FREQ, CMD_RATE, CMD_GAIN_MODE, CMD_GAIN, CMD_PPM, CMD_AGC = 1, 2, 3, 4, 5, 8
+
+    def __init__(self, host="127.0.0.1", port=1234):
+        super().__init__()
+        self.host = host
+        self.port = int(port)
+        self.sock = None
+        self._thread = None
+        self._run = False
+        self._lock = threading.Lock()
+        self.tuner = None
+
+    def open(self):
+        try:
+            self.sock = socket.create_connection((self.host, self.port), timeout=5)
+        except OSError as e:
+            raise SourceError(f"Could not connect to rtl_tcp at {self.host}:{self.port}: {e}\n\n"
+                              "Start it on the remote machine with:  rtl_tcp -a <that machine's LAN IP>\n"
+                              "(rtl_tcp has no password — use it only on your home network.)")
+        self.sock.settimeout(5)
+        hdr = self._recv_exact(12)
+        if hdr[:4] != b"RTL0":
+            raise SourceError("Server did not answer with an rtl_tcp header")
+        self.tuner, ngains = struct.unpack(">II", hdr[4:12])
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+        self._cmd(self.CMD_RATE, self.sample_rate)
+        self._cmd(self.CMD_FREQ, self.center_freq)
+        self._send_gain()
+        if self.ppm:
+            self._cmd(self.CMD_PPM, self.ppm)
+        self._run = True
+        self._thread = threading.Thread(target=self._reader, daemon=True, name="rtltcp-reader")
+        self._thread.start()
+
+    def _recv_exact(self, n):
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self.sock.recv(n - len(buf))
+            if not chunk:
+                raise SourceError("rtl_tcp connection closed")
+            buf += chunk
+        return bytes(buf)
+
+    def _reader(self):
+        try:
+            while self._run:
+                n = self.block_size() * 2
+                self._put(self._recv_exact(n))
+        except Exception as e:
+            if self._run:
+                self._put(SourceError(f"rtl_tcp: {e}"))
+
+    def _cmd(self, cmd, value):
+        if self.sock is None:
+            return
+        with self._lock:
+            self.sock.sendall(struct.pack(">Bi", cmd, int(value)))
+
+    def _send_gain(self):
+        if self.gain is None:
+            self._cmd(self.CMD_GAIN_MODE, 0)
+        else:
+            self._cmd(self.CMD_GAIN_MODE, 1)
+            self._cmd(self.CMD_GAIN, int(round(self.gain * 10)))
+
+    def close(self):
+        self._run = False
+        if self.sock:
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self.sock.close()
+        if self._thread:
+            self._thread.join(timeout=2)
+        self.sock = None
+
+    def set_center_freq(self, f):
+        super().set_center_freq(f)
+        self._cmd(self.CMD_FREQ, f)
+
+    def set_sample_rate(self, fs):
+        super().set_sample_rate(fs)
+        self._cmd(self.CMD_RATE, fs)
+
+    def set_gain(self, gain_db):
+        super().set_gain(gain_db)
+        self._send_gain()
+
+    def set_ppm(self, ppm):
+        super().set_ppm(ppm)
+        self._cmd(self.CMD_PPM, ppm)
+
+
+# ---------------------------------------------------------------------------
+class _Paced(Source):
+    """Base for sources that synthesise/replay data and must pace themselves in real time."""
+
+    def __init__(self):
+        super().__init__()
+        self._thread = None
+        self._run = False
+
+    def open(self):
+        self._run = True
+        self._thread = threading.Thread(target=self._loop, daemon=True, name=f"{self.name}-pacer")
+        self._thread.start()
+
+    def close(self):
+        self._run = False
+        if self._thread:
+            self._thread.join(timeout=2)
+
+    def _loop(self):
+        t0 = time.monotonic()
+        sent = 0
+        while self._run:
+            fs = self.sample_rate
+            n = self.block_size()
+            due = t0 + sent / fs
+            delay = due - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            elif delay < -0.5:  # fell behind: resync instead of bursting
+                t0 = time.monotonic()
+                sent = 0
+            try:
+                blk = self._generate(n)
+            except Exception as e:
+                self._put(SourceError(str(e)))
+                return
+            if blk is None:
+                return
+            self._put(blk)
+            sent += n
+            if fs != self.sample_rate:
+                t0, sent = time.monotonic(), 0
+
+    def _generate(self, n):
+        raise NotImplementedError
+
+
+class IQFileSource(_Paced):
+    """Replays a 2-channel IQ WAV (uint8, int16 or float32). Center frequency is taken
+    from the filename when it contains e.g. '_162550000Hz' or '162.55MHz'."""
+    name = "IQ file"
+    tunable = False
+
+    def __init__(self, path, center_hint=None, loop=True):
+        super().__init__()
+        self.path = path
+        self.loop = loop
+        from scipy.io import wavfile
+        fs, data = wavfile.read(path, mmap=True)
+        if data.ndim != 2 or data.shape[1] != 2:
+            raise SourceError("IQ file must be a 2-channel (I/Q) WAV")
+        self.file_rate = int(fs)
+        self.data = data
+        self.pos = 0
+        self.sample_rate = self.file_rate
+        if data.dtype == np.uint8:
+            self._scale, self._off = 1 / 128.0, 127.5
+        elif data.dtype == np.int16:
+            self._scale, self._off = 1 / 32768.0, 0.0
+        elif data.dtype == np.int32:
+            self._scale, self._off = 1 / 2147483648.0, 0.0
+        else:
+            self._scale, self._off = 1.0, 0.0
+        self.center_freq = center_hint or guess_center_from_name(path) or 100_000_000
+
+    def set_sample_rate(self, fs):
+        pass  # fixed by file
+
+    def set_center_freq(self, f):
+        pass  # fixed by file
+
+    def _generate(self, n):
+        if self.pos + n > len(self.data):
+            if not self.loop:
+                return None
+            self.pos = 0
+        d = np.asarray(self.data[self.pos:self.pos + n], dtype=np.float32)
+        self.pos += n
+        d = (d - self._off) * self._scale
+        return (d[:, 0] + 1j * d[:, 1]).astype(np.complex64)
+
+
+def guess_center_from_name(path):
+    name = os.path.basename(path)
+    m = re.search(r"(\d+(?:\.\d+)?)\s*([kKmMgG]?)Hz", name)
+    if not m:
+        return None
+    v = float(m.group(1))
+    mult = {"": 1, "k": 1e3, "K": 1e3, "m": 1e6, "M": 1e6, "g": 1e9, "G": 1e9}[m.group(2)]
+    return int(v * mult)
+
+
+# ---------------------------------------------------------------------------
+class SimulatorSource(_Paced):
+    """Synthetic band with a handful of stations, for trying the app without hardware."""
+    name = "Simulator"
+
+    def __init__(self):
+        super().__init__()
+        self.rng = np.random.default_rng(1)
+        self.t = 0.0
+        self.noise = 10 ** (-58 / 20)  # per-sample noise amplitude
+        self.phases = {}
+        # (freq, kind, amplitude, params)
+        from .rds import encode_groups, biphase_symbols, callsign_to_pi
+        self.rds_syms = biphase_symbols(encode_groups(callsign_to_pi("KSKY"), "SKYWAVE",
+                                                      "Skywave SDR - simulated RadioText test", pty=10))
+        self.aprs_cycle = -1
+        self.aprs_tones = self._aprs_frame(0, 0.0)
+        self.aprs_phase = 0.0
+        self.stations = [
+            (99_100_000, "wfm_stereo", 0.12, {}),
+            (101_300_000, "wfm_mono", 0.05, {}),
+            (97_500_000, "wfm_mono", 0.01, {}),
+            (119_250_000, "am_voice", 0.03, {"period": 9, "duty": 0.45}),
+            (121_500_000, "am_tone", 0.01, {}),
+            (144_200_000, "usb_tone", 0.01, {}),
+            (144_280_000, "cw", 0.02, {}),
+            (144_390_000, "nfm_aprs", 0.03, {}),
+            (146_520_000, "nfm_voice", 0.04, {"period": 14, "duty": 0.35, "ctcss": 100.0}),
+            (156_800_000, "nfm_voice", 0.03, {"period": 11, "duty": 0.3}),
+            (162_400_000, "nfm_voice", 0.02, {"period": 1, "duty": 1.0}),
+            (162_550_000, "nfm_voice", 0.05, {"period": 1, "duty": 1.0}),
+            (462_562_500, "nfm_voice", 0.05, {"period": 8, "duty": 0.4, "ctcss": 141.3}),
+            (462_675_000, "nfm_voice", 0.02, {"period": 13, "duty": 0.25}),
+        ]
+
+    def _aprs_frame(self, k, t):
+        """Rotating set of simulated APRS stations (all position formats, a few of them moving)."""
+        import math
+        from .aprs import enc_compressed, enc_mic_e, enc_uncompressed
+        from .packet import afsk_tones, ax25_frame, frame_bits
+        kind = k % 7
+        mins = t / 60.0
+        if kind == 0:   # car heading east along a road, uncompressed + course/speed
+            lat, lon = 34.020 + 0.002 * math.sin(mins), -118.300 + 0.010 * mins
+            fr = ax25_frame("KD6SIM-9", "APRS", ["WIDE1-1", "WIDE2-1"],
+                            "!" + enc_uncompressed(lat, lon, "/", ">") + "090/035/A=000310 Skywave sim car")
+        elif kind == 1:  # Mic-E handheld/mobile heading north-west
+            lat, lon = 34.000 + 0.006 * mins, -118.200 - 0.006 * mins
+            dest, info = enc_mic_e(lat, lon, 30, 315, "/", "k")
+            fr = ax25_frame("KD6MIC-7", dest, ["WIDE1-1"], info + "]Mic-E truck=")
+        elif kind == 2:  # compressed tracker circling
+            a = mins * 0.8
+            lat, lon = 34.080 + 0.015 * math.sin(a), -118.250 + 0.018 * math.cos(a)
+            fr = ax25_frame("KD6TRK-12", "APDR16", ["WIDE1-1"],
+                            "=" + enc_compressed(lat, lon, "/", "b", (math.degrees(a) + 180) % 360, 9) + "Bike tracker")
+        elif kind == 3:
+            fr = ax25_frame("KD6HOM", "APRS", ["WIDE2-1"], "=" + enc_uncompressed(34.050, -118.330, "/", "-") + "Home station")
+        elif kind == 4:
+            fr = ax25_frame("MTSIM", "APN383", ["WIDE2-1"],
+                            "!" + enc_uncompressed(34.226, -118.066, "/", "#") + "PHG7530 Mountaintop digipeater")
+        elif kind == 5:
+            fr = ax25_frame("KD6WX", "APRS", [], "@111530z" + enc_uncompressed(34.110, -118.150, "/", "_")
+                            + "270/006g012t064r000h52b10142 Simulated weather")
+        else:
+            fr = ax25_frame("KD6HOM", "APRS", ["WIDE2-1"],
+                            ";FIELDDAY *111530z" + enc_uncompressed(34.140, -118.390, "/", ";") + "Field Day site")
+        return afsk_tones(frame_bits(fr))
+
+    def _voice(self, t, seed):
+        # buzzy 'voice': harmonics of a wandering pitch, chopped into syllables
+        pitch = 140 + 40 * np.sin(2 * np.pi * 0.7 * t + seed)
+        ph = 2 * np.pi * np.cumsum(pitch) / self.sample_rate + seed * 10 + self.t * 0
+        v = np.zeros_like(t)
+        for k, a in ((1, 1.0), (2, 0.6), (3, 0.4), (5, 0.25), (7, 0.15)):
+            v += a * np.sin(k * ph)
+        syll = 0.5 + 0.5 * np.sin(2 * np.pi * 3.1 * t + seed) ** 2
+        return 0.35 * v * syll
+
+    def _generate(self, n):
+        fs = self.sample_rate
+        t = self.t + np.arange(n) / fs
+        x = (self.rng.standard_normal(n) + 1j * self.rng.standard_normal(n)).astype(np.complex64)
+        x *= np.float32(self.noise / np.sqrt(2))
+        for i, (f, kind, amp, p) in enumerate(self.stations):
+            off = f - self.center_freq
+            if abs(off) > fs / 2 * 0.95:
+                continue
+            if kind == "nfm_aprs":
+                cyc = int(self.t // 6.0)
+                if cyc != self.aprs_cycle:
+                    self.aprs_cycle = cyc
+                    self.aprs_tones = self._aprs_frame(cyc, self.t)
+                if (self.t % 6.0) > len(self.aprs_tones) / 1200 + 0.05:
+                    continue
+            if "period" in p:
+                cyc = (self.t / p["period"] + i * 0.37) % 1.0
+                if cyc > p["duty"]:
+                    continue
+            if kind.startswith("wfm"):
+                if kind == "wfm_stereo":
+                    left = 0.5 * np.sin(2 * np.pi * 440 * t)
+                    right = 0.5 * np.sin(2 * np.pi * 1000 * t)
+                    pil = 2 * np.pi * 19_000 * t
+                    mpx = 0.45 * (left + right) + 0.1 * np.sin(pil) + 0.45 * (left - right) * np.sin(2 * pil)
+                    bp = t * 1187.5
+                    k = np.floor(bp).astype(np.int64)
+                    half = np.where(bp - k < 0.5, 1.0, -1.0)
+                    sym = self.rds_syms[k % len(self.rds_syms)]
+                    mpx = mpx + 0.04 * sym * half * np.sin(3 * pil + 0.7)
+                else:
+                    mpx = 0.8 * self._voice(t, i) + 0.2 * np.sin(2 * np.pi * 600 * t)
+                dev = 75_000 * mpx
+                inst = off + dev
+            elif kind == "nfm_aprs":
+                tp = (t - np.floor(t / 6.0) * 6.0)          # seconds into the 6 s cycle
+                bit = np.minimum((tp * 1200).astype(np.int64), len(self.aprs_tones) - 1)
+                f_a = self.aprs_tones[bit]
+                aph = self.aprs_phase + 2 * np.pi * np.cumsum(f_a) / fs
+                self.aprs_phase = float(aph[-1] % (2 * np.pi))
+                inst = off + 3_000 * np.sin(aph)
+            elif kind.startswith("nfm"):
+                m = self._voice(t, i)
+                if "ctcss" in p:
+                    m = m + 0.15 * np.sin(2 * np.pi * p["ctcss"] * t)
+                inst = off + 3_000 * m
+            else:
+                inst = None
+            if inst is not None:
+                ph0 = self.phases.get(i, 0.0)
+                ph = ph0 + 2 * np.pi * np.cumsum(inst) / fs
+                self.phases[i] = float(ph[-1] % (2 * np.pi))
+                x += (amp * np.exp(1j * ph)).astype(np.complex64)
+                continue
+            carrier = np.exp(2j * np.pi * off * t)
+            if kind == "am_voice":
+                env = 1 + 0.8 * self._voice(t, i) / 0.6
+            elif kind == "am_tone":
+                env = 1 + 0.7 * np.sin(2 * np.pi * 800 * t)
+            elif kind == "usb_tone":
+                carrier = np.exp(2j * np.pi * (off + 1_000) * t)
+                env = 1.0
+            elif kind == "cw":
+                key = (np.floor(t * 8) % 4) < 2  # simple dit-dah rhythm
+                env = key.astype(np.float32)
+            else:
+                env = 1.0
+            x += (amp * env * carrier).astype(np.complex64)
+        self.t += n / fs
+        return x

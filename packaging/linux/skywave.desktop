@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Skywave SDR
+GenericName=Software Defined Radio
+Comment=RTL-SDR receiver with multi-VFO, scanner, RDS and APRS
+Exec=skywave %F
+Icon=skywave
+Terminal=false
+Categories=HamRadio;Network;AudioVideo;Audio;
+Keywords=SDR;RTL-SDR;radio;scanner;receiver;
+StartupWMClass=skywave

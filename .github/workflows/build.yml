@@ -1,0 +1,104 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: System libraries
+        run: sudo apt-get update && sudo apt-get install -y libportaudio2 libxcb-cursor0 libegl1 libxkbcommon-x11-0
+      - run: pip install -r requirements.txt
+      - name: Unit tests
+        env: { QT_QPA_PLATFORM: offscreen }
+        run: python tests/run_all.py
+      - name: App self-test
+        env: { QT_QPA_PLATFORM: offscreen }
+        run: python -m skywave --selftest
+
+  windows:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -r requirements.txt pyinstaller
+      - name: Version
+        id: v
+        shell: bash
+        run: echo "version=$(python -c 'from skywave.version import __version__; print(__version__)')" >> "$GITHUB_OUTPUT"
+      - run: python packaging/windows/make_version_info.py
+      - run: pyinstaller --noconfirm packaging/skywave.spec
+      - name: Frozen self-test
+        env: { QT_QPA_PLATFORM: offscreen }
+        run: |
+          $p = Start-Process dist\skywave\skywave.exe -ArgumentList "--selftest" -Wait -PassThru
+          Get-Content "$env:APPDATA\Skywave\skywave.log" -Tail 20
+          if ($p.ExitCode -ne 0) { exit 1 }
+      - name: Installer
+        run: |
+          choco install innosetup -y --no-progress
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DMyAppVersion=${{ steps.v.outputs.version }} packaging\windows\skywave.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SkywaveSDR-windows
+          path: dist/installer/*.exe
+
+  linux:
+    needs: test
+    runs-on: ubuntu-22.04   # older glibc = runs on more distros
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: System libraries
+        run: sudo apt-get update && sudo apt-get install -y libportaudio2 libxcb-cursor0 libegl1 libxkbcommon-x11-0 librtlsdr0 libfuse2
+      - run: pip install -r requirements.txt pyinstaller
+      - run: pyinstaller --noconfirm packaging/skywave.spec
+      - name: Frozen self-test
+        env: { QT_QPA_PLATFORM: offscreen }
+        run: |
+          dist/skywave/skywave --check-driver   # fails if the bundled RTL-SDR driver is missing
+          dist/skywave/skywave --selftest
+      - run: bash packaging/linux/build_deb.sh
+      - run: bash packaging/linux/build_appimage.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SkywaveSDR-linux
+          path: |
+            dist/deb/*.deb
+            dist/*.AppImage
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux]          # the Windows installer comes from the release-assets branch (hand-built)
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: SkywaveSDR-linux, path: artifacts/linux }
+      - name: Hand-built Windows installer (release-assets branch)
+        run: |
+          git fetch --depth 1 origin release-assets
+          git checkout FETCH_HEAD -- installer
+          ls -la installer
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: Skywave SDR ${{ github.ref_name }}
+          body_path: .github/release-notes-${{ github.ref_name }}.md
+          overwrite_files: false
+          files: |
+            installer/*.exe
+            docs/*.pdf
+            artifacts/linux/deb/*.deb
+            artifacts/linux/*.AppImage

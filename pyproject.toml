@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "skywave-sdr"
+dynamic = ["version"]
+description = "RTL-SDR receiver: multi-VFO, RDS, APRS, parallel scanner, recording scheduler"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy>=1.24",
+  "scipy>=1.10",
+  "PyQt6>=6.5",
+  "pyqtgraph>=0.13.3",
+  "sounddevice>=0.4.6",
+  "pyrtlsdr>=0.2.93",
+]
+
+[project.optional-dependencies]
+lib = ["pyrtlsdrlib"]          # bundled librtlsdr binaries (Windows/macOS)
+build = ["pyinstaller>=6.0"]
+
+[project.gui-scripts]
+skywave = "skywave.app:main"
+
+[tool.setuptools]
+packages = ["skywave"]
+
+[tool.setuptools.package-data]
+skywave = ["resources/*"]
+
+[tool.setuptools.dynamic]
+version = {attr = "skywave.version.__version__"}

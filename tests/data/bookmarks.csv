@@ -1,0 +1,7 @@
+# Tag name          ;  color
+Untagged            ; #c0c0c0
+Ham                 ; #00ff00
+
+# Frequency ; Name                     ; Modulation          ;  Bandwidth; Tags
+  146520000 ; 2m calling               ; Narrow FM           ;      10000; Ham
+   99100000 ; Local FM                 ; WFM (stereo)        ;     160000; Untagged

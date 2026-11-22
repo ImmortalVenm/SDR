@@ -1,0 +1,2610 @@
+"""Skywave SDR — main window."""
+from __future__ import annotations
+
+import csv
+import datetime as dt
+import logging
+from dataclasses import dataclass, field
+import os
+import sys
+import time
+
+from PyQt6.QtCore import QByteArray, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QColor, QDesktopServices, QIcon, QKeySequence, QShortcut
+from PyQt6.QtWidgets import (
+    QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+    QDoubleSpinBox, QFileDialog, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView,
+    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPushButton,
+    QRadioButton, QScrollArea, QSlider, QSpinBox, QSplitter, QStatusBar, QTableWidget, QTableWidgetItem, QTabWidget,
+    QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+)
+
+from . import logsetup, store
+from .aprs import compass
+from .aprsdb import StationDB
+from .audio import list_output_devices
+from .audioproc import CTCSS_TONES, NR_LEVELS
+from .mapview import DEFAULT_TILES, TileMap, ago
+from .importers import import_any
+from .panels import AudioView, HistoryView
+from .scheduler import REPEATS, ScheduleEntry
+from .version import __version__
+from .bandplan import SCAN_PRESETS, band_at
+from .dsp import MODE_DEFAULTS, MODES, SAMPLE_RATES
+from .engine import Engine
+from .recorder import audio_filename, iq_filename
+from .rigctl import RigctlServer
+from .scanner import Channel, Scanner
+from .sources import IQFileSource, RtlSdrSource, RtlTcpSource, SimulatorSource, SourceError, R820T_GAINS
+from .spectrum_view import SpectrumView
+from .widgets import FreqDisplay, KHzSpin, Led, SignalMeter, TuneKnob, fmt_freq, parse_freq
+
+SOURCES = ["Simulator", "RTL-SDR (USB)", "rtl_tcp (network)", "IQ file"]
+pg_color = QColor
+RESOURCES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "resources")
+DECODERS = ["None", "APRS / AX.25 (1200 baud)"]
+log = logging.getLogger("skywave.app")
+STEPS = [10, 50, 100, 500, 1_000, 2_500, 5_000, 6_250, 8_330, 10_000, 12_500, 15_000, 25_000,
+         50_000, 100_000, 200_000, 1_000_000]
+ACTIVITY_LOG = os.path.join(store.HOME, "activity.csv")
+VFO_COLORS = ["#ff5a5a", "#5cf2b0", "#ffb347", "#c792ea", "#4fa3ff", "#f78c6c", "#ffe68a", "#38d6c7"]
+
+
+@dataclass
+class VfoUi:
+    id: int
+    name: str
+    freq: float
+    mode: str
+    color: str
+    bw: dict = field(default_factory=lambda: {m: d["bw"] for m, d in MODE_DEFAULTS.items()})
+    volume: int = 100
+    pan: int = 0
+    muted: bool = False
+    squelch: int = 0
+    agc: str = "Medium"
+    nr: str = "Off"
+    anf: bool = False
+    tone: float | None = None
+    decoder: str = "None"
+
+
+def step_label(s):
+    return f"{s/1e6:g} MHz" if s >= 1e6 else (f"{s/1e3:g} kHz" if s >= 1000 else f"{s} Hz")
+
+
+class BookmarkDialog(QDialog):
+    def __init__(self, parent, bm: store.Bookmark, groups):
+        super().__init__(parent)
+        self.setWindowTitle("Bookmark")
+        f = QFormLayout(self)
+        self.name = QLineEdit(bm.name)
+        self.freq = QLineEdit(f"{bm.freq/1e6:.6f}")
+        self.mode = QComboBox()
+        self.mode.addItems(MODES)
+        self.mode.setCurrentText(bm.mode)
+        self.bw = QDoubleSpinBox(decimals=2, minimum=0.1, maximum=250, suffix=" kHz")
+        self.bw.setValue(bm.bw / 1e3)
+        self.group = QComboBox(editable=True)
+        self.group.addItems(sorted(set(groups) | {bm.group}))
+        self.group.setCurrentText(bm.group)
+        self.notes = QLineEdit(bm.notes)
+        for lbl, w in (("Name", self.name), ("Frequency (MHz)", self.freq), ("Mode", self.mode),
+                       ("Bandwidth", self.bw), ("Group", self.group), ("Notes", self.notes)):
+            f.addRow(lbl, w)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        f.addRow(bb)
+
+    def result_bookmark(self):
+        return store.Bookmark(self.name.text().strip() or "Untitled", parse_freq(self.freq.text()),
+                              self.mode.currentText(), self.bw.value() * 1e3,
+                              self.group.currentText().strip() or "General", self.notes.text())
+
+
+class MainWindow(QMainWindow):
+    recFinished = pyqtSignal(object)
+
+    # the main controls always act on the active VFO
+    vfo = property(lambda self: self.av.freq, lambda self, v: setattr(self.av, "freq", float(v)))
+    mode = property(lambda self: self.av.mode, lambda self, v: setattr(self.av, "mode", v))
+    bw = property(lambda self: self.av.bw)
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(f"Skywave SDR {__version__}")
+        self.setWindowIcon(QIcon(os.path.join(RESOURCES, "skywave.png")))
+        self.s = store.load_settings()
+        self.bookmarks = store.load_bookmarks()
+        self.engine = Engine()
+        self.engine.frame.connect(self._on_frame)
+        self.engine.failed.connect(self._on_failed)
+        self.engine.warning.connect(lambda m: self.statusBar().showMessage("⚠ " + m, 8000))
+        self.engine.packet.connect(self._on_packet)
+        self.packets = []
+        self.aprs = StationDB(os.path.join(store.HOME, "aprs_stations.json"))
+        if self.aprs.load() == 0:
+            self.aprs.import_log(os.path.join(store.HOME, "packets.log"))
+        self.schedule = []
+        self._sched_run = None
+        self.recFinished.connect(self._add_recording)
+        self.scanner = Scanner(self._scan_tune)
+        self.scanner.on_status = lambda t: self.scan_status.setText(t)
+        self.scanner.on_hit_start = self._hit_start
+        self.scanner.on_hit_end = self._hit_end
+        self.hits = []
+        first = VfoUi(self.engine.active, "VFO 1", float(self.s["vfo"]), self.s["mode"], VFO_COLORS[0])
+        first.bw.update({k: float(v) for k, v in self.s.get("bw", {}).items()})
+        first.squelch = int(self.s.get("squelch", 0))
+        self.vfo_list = {first.id: first}
+        self.av = first
+        self.rig = RigctlServer()
+        self.rig.setFrequency.connect(lambda f: self.tune(f))
+        self.rig.setMode.connect(self._rig_mode)
+        self.step = {m: d["step"] for m, d in MODE_DEFAULTS.items()}
+        self.step.update({k: int(v) for k, v in self.s.get("step", {}).items()})
+        self._band = band_at(self.vfo)
+        self._last_frame_t = 0
+        self._manual_rec = False
+
+        self._build_ui()
+        self._apply_settings_to_ui()
+        self.engine.fs = int(self.s["sample_rate"])
+        self.engine.center = int(self.vfo - self.engine.fs / 4)
+        self.engine.vfo = self.vfo
+        self._apply_demod()
+        self.engine.set_vfo_audio(first.id, squelch=first.squelch)
+        for d in self.s.get("vfos", []):
+            try:
+                self.add_vfo(d["freq"], d["mode"], d["bw"], name=d.get("name"), volume=d.get("volume", 100),
+                             pan=d.get("pan", 0), muted=d.get("muted", False), squelch=d.get("squelch", 0),
+                             select=False)
+            except Exception:
+                pass
+        for vu, d in zip(self.vfo_list.values(), self.s.get("vfo_dsp", [])):
+            vu.agc, vu.nr, vu.anf = d.get("agc", "Medium"), d.get("nr", "Off"), bool(d.get("anf", False))
+            vu.tone, vu.decoder = d.get("tone"), d.get("decoder", "None")
+            self._apply_vfo_dsp(vu)
+        self._sync_dsp_controls()
+        self._refresh_vfo_table()
+        self._update_tuning_ui()
+        if self.s.get("rig_autostart"):
+            QTimer.singleShot(500, lambda: self.rig_btn.click())
+        if self.s.get("geometry"):
+            self.restoreGeometry(QByteArray.fromHex(self.s["geometry"].encode()))
+        else:
+            self.resize(1500, 920)
+        if self.s["source"] == "Simulator":
+            QTimer.singleShot(200, self.start_radio)
+        else:
+            self.statusBar().showMessage("Press ▶ (or Space) to start the radio", 8000)
+            self.view.set_stopped(True)
+
+    # ================================================================ UI
+    def _build_ui(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(8, 6, 8, 4)
+        root.setSpacing(6)
+
+        # --- row 1: power, frequency, modes, bandwidth, step
+        r1 = QHBoxLayout()
+        self.power_btn = QPushButton("▶  Start")
+        self.power_btn.setCheckable(True)
+        self.power_btn.setMinimumWidth(96)
+        self.power_btn.setObjectName("power")
+        self.power_btn.clicked.connect(self._power_clicked)
+        r1.addWidget(self.power_btn)
+        self.source_lbl = QLabel()
+        self.source_lbl.setObjectName("dim")
+        # (the source name is shown in the status bar; the label is kept for the Start button's tooltip)
+        r1.addSpacing(4)
+        self.freq_disp = FreqDisplay()
+        self.freq_disp.changed.connect(lambda f: self.tune(f))
+        self.freq_disp.error = lambda m: self.statusBar().showMessage(m, 5000)
+        r1.addWidget(self.freq_disp)
+        r1.addSpacing(4)
+        self.mode_group = QButtonGroup(self)
+        self.mode_group.setExclusive(True)
+        for m in MODES:
+            b = QPushButton(m)
+            b.setCheckable(True)
+            b.setObjectName("mode")
+            b.setFixedWidth(42)
+            self.mode_group.addButton(b)
+            b.clicked.connect(lambda _, m=m: self.set_mode(m, user=True))
+            r1.addWidget(b)
+        r1.addSpacing(4)
+        g = QGridLayout()
+        g.addWidget(QLabel("Bandwidth"), 0, 0)
+        self.bw_spin = KHzSpin()
+        self.bw_spin.setSingleStep(0.5)
+        self.bw_spin.setToolTip("Receive bandwidth. You can also drag the edges of the shaded passband "
+                                "(zoom in with Ctrl+wheel first if it's narrow).")
+        self.bw_spin.setKeyboardTracking(False)
+        self.bw_spin.valueChanged.connect(self._bw_changed)
+        g.addWidget(self.bw_spin, 1, 0)
+        g.addWidget(QLabel("Step"), 0, 1)
+        self.step_combo = QComboBox()
+        for st in STEPS:
+            self.step_combo.addItem(step_label(st), st)
+        self.step_combo.currentIndexChanged.connect(self._step_changed)
+        g.addWidget(self.step_combo, 1, 1)
+        r1.addLayout(g)
+        r1.addSpacing(4)
+        self.knob_ch = TuneKnob("CHANNEL", "#5cf2b0")
+        self.knob_ch.setToolTip("Channel knob: one click = one Step (the Step box).\n"
+                                "Drag around it, scroll over it (Shift = ×10), or click it and use the arrow keys.")
+        self.knob_ch.turned.connect(self._knob_channel)
+        self.knob_fine = TuneKnob("FINE TUNE", "#ffb347")
+        self.knob_fine.setToolTip("Fine-tune knob: 10 Hz (SSB/CW), 100 Hz (NFM/AM) or 1 kHz (WFM) per click.\n"
+                                  "Double-click to snap back onto the channel grid.")
+        self.knob_fine.turned.connect(self._knob_fine)
+        self.knob_fine.doubleClicked.connect(lambda: self.tune(self._snap(self.vfo)))
+        r1.addWidget(self.knob_ch)
+        r1.addWidget(self.knob_fine)
+        r1.addStretch(1)
+        self.goto = QLineEdit()
+        self.goto.setPlaceholderText("Go to…  162.55 · 1090M · 7200k")
+        self.goto.setMaximumWidth(230)
+        self.goto.setMinimumWidth(90)
+        self.goto.returnPressed.connect(self._goto)
+        r1.addWidget(self.goto)
+        root.addLayout(r1)
+
+        # --- row 2: gain, volume, squelch, meter, indicators
+        r2 = QHBoxLayout()
+        r2.addWidget(QLabel("RF Gain"))
+        self.gain_auto = QCheckBox("Auto")
+        self.gain_auto.toggled.connect(self._gain_changed)
+        r2.addWidget(self.gain_auto)
+        self.gain_slider = QSlider(Qt.Orientation.Horizontal, minimum=0, maximum=len(R820T_GAINS) - 1)
+        self.gain_slider.setMinimumWidth(80)
+        self.gain_slider.setMaximumWidth(140)
+        self.gain_slider.valueChanged.connect(self._gain_changed)
+        r2.addWidget(self.gain_slider)
+        self.gain_lbl = QLabel("—")
+        self.gain_lbl.setMinimumWidth(56)
+        r2.addWidget(self.gain_lbl)
+        r2.addSpacing(6)
+        r2.addWidget(QLabel("Volume"))
+        self.vol_slider = QSlider(Qt.Orientation.Horizontal, minimum=0, maximum=100)
+        self.vol_slider.setMinimumWidth(70)
+        self.vol_slider.setMaximumWidth(110)
+        self.vol_slider.valueChanged.connect(self._vol_changed)
+        r2.addWidget(self.vol_slider)
+        self.mute_btn = QPushButton("Mute")
+        self.mute_btn.setCheckable(True)
+        self.mute_btn.toggled.connect(lambda on: setattr(self.engine.audio, "muted", on))
+        r2.addWidget(self.mute_btn)
+        r2.addSpacing(6)
+        r2.addWidget(QLabel("Squelch"))
+        self.sq_slider = QSlider(Qt.Orientation.Horizontal, minimum=0, maximum=40)
+        self.sq_slider.setMinimumWidth(70)
+        self.sq_slider.setMaximumWidth(120)
+        self.sq_slider.setToolTip("Opens when the channel is this many dB above the measured noise floor.\n"
+                                  "Tracks the noise floor automatically — no re-adjusting when gain changes.")
+        self.sq_slider.valueChanged.connect(self._sq_changed)
+        r2.addWidget(self.sq_slider)
+        self.sq_lbl = QLabel("Off")
+        self.sq_lbl.setMinimumWidth(44)
+        r2.addWidget(self.sq_lbl)
+        r2.addSpacing(6)
+        self.meter = SignalMeter()
+        r2.addWidget(self.meter, 1)
+        self.led_sq = Led("SIGNAL", "#5cf2b0")
+        self.led_st = Led("STEREO", "#4fa3ff")
+        self.led_rec = Led("REC", "#ff4d4d")
+        self.led_scan = Led("SCAN", "#ffb347")
+        self.led_rds = Led("RDS", "#9fe6ff")
+        for l in (self.led_sq, self.led_st, self.led_rds, self.led_rec, self.led_scan):
+            r2.addWidget(l)
+        root.addLayout(r2)
+
+        # --- row 3: per-VFO audio DSP + decoder
+        r3 = QHBoxLayout()
+        r3.addWidget(QLabel("AGC"))
+        self.agc_combo = QComboBox()
+        self.agc_combo.addItems(["Fast", "Medium", "Slow", "Off"])
+        self.agc_combo.setToolTip("AM/SSB/CW AGC release speed. Off holds the current gain.")
+        self.agc_combo.currentTextChanged.connect(lambda t: self._vfo_dsp(agc=t))
+        r3.addWidget(self.agc_combo)
+        r3.addSpacing(8)
+        r3.addWidget(QLabel("Noise reduction"))
+        self.nr_combo = QComboBox()
+        self.nr_combo.addItems(list(NR_LEVELS))
+        self.nr_combo.setToolTip("Spectral noise reduction on the audio (AM, NFM, SSB, CW)")
+        self.nr_combo.currentTextChanged.connect(lambda t: self._vfo_dsp(nr=t))
+        r3.addWidget(self.nr_combo)
+        self.anf_cb = QCheckBox("Auto notch")
+        self.anf_cb.setToolTip("Removes steady whistles/heterodynes (carriers beating in SSB/AM)")
+        self.anf_cb.toggled.connect(lambda on: self._vfo_dsp(anf=on))
+        r3.addWidget(self.anf_cb)
+        r3.addSpacing(8)
+        r3.addWidget(QLabel("Tone squelch"))
+        self.tone_combo = QComboBox()
+        self.tone_combo.addItem("Off", None)
+        for t in CTCSS_TONES:
+            self.tone_combo.addItem(f"{t:.1f} Hz", t)
+        self.tone_combo.setToolTip("NFM: only open the squelch when this CTCSS tone is present")
+        self.tone_combo.currentIndexChanged.connect(lambda: self._vfo_dsp(tone=self.tone_combo.currentData()))
+        r3.addWidget(self.tone_combo)
+        self.ctcss_lbl = QLabel("")
+        self.ctcss_lbl.setMinimumWidth(110)
+        self.ctcss_lbl.setToolTip("Detected CTCSS tone (NFM)")
+        r3.addWidget(self.ctcss_lbl)
+        r3.addSpacing(8)
+        r3.addWidget(QLabel("Decoder"))
+        self.dec_combo = QComboBox()
+        self.dec_combo.addItems(DECODERS)
+        self.dec_combo.setToolTip("Decode data on this VFO (NFM). Results appear in the Decode tab.")
+        self.dec_combo.currentTextChanged.connect(lambda t: self._vfo_dsp(decoder=t))
+        r3.addWidget(self.dec_combo)
+        r3.addStretch(1)
+        self.ts_btn = QPushButton("⟲ Save last 30 s")
+        self.ts_btn.setToolTip("Time-shift: save the audio you just heard (buffer length in Record tab)")
+        self.ts_btn.clicked.connect(lambda: self.save_timeshift(30))
+        r3.addWidget(self.ts_btn)
+        root.addLayout(r3)
+
+        # --- main area
+        split = QSplitter(Qt.Orientation.Horizontal)
+        self.view = SpectrumView()
+        self.view.tuneRequested.connect(lambda f: self.tune(self._snap(f)))
+        self.view.wheelTune.connect(self._wheel_tune)
+        self.view.contextRequested.connect(self._spectrum_menu)
+        self.view.vfoSelected.connect(self.select_vfo)
+        self.view.vfoDragged.connect(self._vfo_dragged)
+        self.view.bwDragged.connect(self._bw_dragged)
+        self.vsplit = QSplitter(Qt.Orientation.Vertical)
+        self.vsplit.addWidget(self.view)
+        self.bottom = QSplitter(Qt.Orientation.Horizontal)
+        self.audio_view = AudioView()
+        self.history = HistoryView()
+        self.history.log_btn.toggled.connect(self._history_log)
+        self.history.export_btn.clicked.connect(self._history_export)
+        self.bottom.addWidget(self.audio_view)
+        self.bottom.addWidget(self.history)
+        self.vsplit.addWidget(self.bottom)
+        self.vsplit.setStretchFactor(0, 4)
+        self.vsplit.setStretchFactor(1, 1)
+        self.vsplit.setSizes([700, 190])
+        self.main_tabs = QTabWidget()
+        self.main_tabs.setObjectName("main")
+        self.main_tabs.addTab(self.vsplit, "Spectrum")
+        self.main_tabs.addTab(self._build_map_page(), "APRS Map")
+        split.addWidget(self.main_tabs)
+        self.tabs = QTabWidget()
+        self.tabs.setMinimumWidth(420)
+        self.tabs.addTab(self._build_bookmarks_tab(), "Bookmarks")
+        self.tabs.addTab(self._build_vfo_tab(), "VFOs")
+        self.tabs.addTab(self._build_scanner_tab(), "Scan")
+        self.tabs.addTab(self._scroll(self._build_record_tab()), "Record")
+        self.tabs.addTab(self._build_decode_tab(), "Decode")
+        self.tabs.addTab(self._build_display_tab(), "Display")
+        self.tabs.addTab(self._scroll(self._build_radio_tab()), "Radio")
+        split.addWidget(self.tabs)
+        split.setStretchFactor(0, 4)
+        split.setStretchFactor(1, 1)
+        split.setSizes([1100, 400])
+        root.addWidget(split, 1)
+
+        sb = QStatusBar()
+        self.setStatusBar(sb)
+        self.stat_lbl = QLabel()
+        self.stat_lbl.setObjectName("dim")
+        # long status text must never force the window wider than the screen
+        self.stat_lbl.setMinimumWidth(1)
+        from PyQt6.QtWidgets import QSizePolicy
+        self.stat_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        sb.addPermanentWidget(self.stat_lbl)
+
+        # shortcuts
+        QShortcut(QKeySequence("Ctrl+D"), self, activated=self.bookmark_current)
+        QShortcut(QKeySequence("Ctrl+R"), self, activated=lambda: self.rec_audio_btn.click())
+        QShortcut(QKeySequence("Ctrl+0"), self, activated=self.view.reset_zoom)
+        QShortcut(QKeySequence("F5"), self, activated=self._scan_button)
+        QShortcut(QKeySequence("Shift+F5"), self, activated=lambda: self._scan_toggle(False))
+        QShortcut(QKeySequence("F11"), self, activated=lambda: self.showNormal() if self.isFullScreen() else self.showFullScreen())
+        QShortcut(QKeySequence("Home"), self, activated=lambda: self.wf_toggle.toggle())
+        QShortcut(QKeySequence("Ctrl+N"), self, activated=lambda: self.add_vfo())
+        QShortcut(QKeySequence("F2"), self, activated=lambda: self.freq_disp.start_edit())
+        QShortcut(QKeySequence("Ctrl+M"), self,
+                  activated=lambda: self.main_tabs.setCurrentIndex(1 - self.main_tabs.currentIndex()))
+        QShortcut(QKeySequence("Tab"), self, activated=lambda: self._cycle_vfo(1))
+
+    def keyPressEvent(self, ev):
+        k = ev.key()
+        mult = 10 if ev.modifiers() & Qt.KeyboardModifier.ShiftModifier else 1
+        if k in (Qt.Key.Key_Left, Qt.Key.Key_Down):
+            self.tune(self.vfo - self.step[self.mode] * mult)
+        elif k in (Qt.Key.Key_Right, Qt.Key.Key_Up):
+            self.tune(self.vfo + self.step[self.mode] * mult)
+        elif k == Qt.Key.Key_Space:
+            self.power_btn.click()
+        elif k == Qt.Key.Key_M:
+            self.mute_btn.toggle()
+        elif k in (Qt.Key.Key_PageUp, Qt.Key.Key_PageDown):
+            self._jump_bookmark(1 if k == Qt.Key.Key_PageUp else -1)
+        else:
+            super().keyPressEvent(ev)
+
+    # ---------------------------------------------------------------- tabs
+    def _build_vfo_tab(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        hint = QLabel("Listen to several frequencies inside the same window at once. The main controls act on "
+                      "the selected VFO. Click a VFO's passband on the spectrum to select it, drag its line to "
+                      "move it. Tab cycles VFOs · Ctrl+N adds one.")
+        hint.setWordWrap(True)
+        hint.setObjectName("dim")
+        v.addWidget(hint)
+        self.vfo_table = QTableWidget(0, 6)
+        self.vfo_table.setHorizontalHeaderLabels(["VFO", "MHz", "Mode", "Volume", "Pan", "Mute"])
+        hh = self.vfo_table.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.vfo_table.verticalHeader().setVisible(False)
+        self.vfo_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.vfo_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.vfo_table.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked)
+        self.vfo_table.itemSelectionChanged.connect(self._vfo_table_selected)
+        self.vfo_table.itemChanged.connect(self._vfo_renamed)
+        v.addWidget(self.vfo_table, 1)
+        h = QHBoxLayout()
+        a = QPushButton("Add VFO")
+        a.clicked.connect(lambda: self.add_vfo())
+        r = QPushButton("Remove")
+        r.clicked.connect(self.remove_active_vfo)
+        h.addWidget(a)
+        h.addWidget(r)
+        h.addStretch(1)
+        v.addLayout(h)
+        return w
+
+    def add_vfo(self, freq=None, mode=None, bw=None, name=None, volume=100, pan=0, muted=False, squelch=0,
+                select=True):
+        if len(self.vfo_list) >= 8:
+            self.statusBar().showMessage("Up to 8 VFOs", 3000)
+            return
+        mode = mode or self.mode
+        if freq is None:
+            fs = self.engine.fs
+            freq = self.vfo + max(self.bw[self.mode] * 1.5, 25e3)
+            if abs(freq - self.engine.center) > fs * 0.45:
+                freq = self.engine.center - fs / 8
+        bw = bw or self.bw.get(mode, MODE_DEFAULTS[mode]["bw"])
+        vid = self.engine.add_vfo(freq, mode, bw)
+        used = {x.color for x in self.vfo_list.values()}
+        color = next((c for c in VFO_COLORS if c not in used), VFO_COLORS[len(self.vfo_list) % len(VFO_COLORS)])
+        nums = {int(x.name.split()[-1]) for x in self.vfo_list.values() if x.name.startswith("VFO ") and x.name.split()[-1].isdigit()}
+        n = next(i for i in range(1, 20) if i not in nums)
+        vu = VfoUi(vid, name or f"VFO {n}", float(freq), mode, color, volume=volume, pan=pan, muted=muted,
+                   squelch=squelch)
+        vu.bw[mode] = bw
+        self.vfo_list[vid] = vu
+        self.engine.set_vfo_audio(vid, volume=(volume / 100) ** 2, pan=pan / 100, muted=muted, squelch=squelch)
+        self._refresh_vfo_table()
+        if select:
+            self.select_vfo(vid)
+        else:
+            self._update_tuning_ui()
+        return vid
+
+    def remove_active_vfo(self):
+        if len(self.vfo_list) <= 1:
+            return
+        if self.scanner.active:
+            self._scan_toggle(False)
+        vid = self.av.id
+        self.engine.remove_vfo(vid)
+        del self.vfo_list[vid]
+        self.select_vfo(next(iter(self.vfo_list)))
+        self._refresh_vfo_table()
+
+    def select_vfo(self, vid):
+        if vid not in self.vfo_list:
+            return
+        if self.scanner.active and vid != self.av.id:
+            self._scan_toggle(False)
+        self.av = self.vfo_list[vid]
+        self.engine.set_active(vid)
+        self._band = band_at(self.vfo)
+        self._apply_demod()
+        self.sq_slider.blockSignals(True)
+        self.sq_slider.setValue(self.av.squelch)
+        self.sq_slider.blockSignals(False)
+        self.sq_lbl.setText("Off" if self.av.squelch == 0 else f"{self.av.squelch} dB")
+        self._sync_dsp_controls()
+        for r in range(self.vfo_table.rowCount()):
+            it = self.vfo_table.item(r, 0)
+            if it and it.data(Qt.ItemDataRole.UserRole) == vid and self.vfo_table.currentRow() != r:
+                self.vfo_table.blockSignals(True)
+                self.vfo_table.selectRow(r)
+                self.vfo_table.blockSignals(False)
+        self._update_tuning_ui()
+
+    def _cycle_vfo(self, d):
+        ids = list(self.vfo_list)
+        self.select_vfo(ids[(ids.index(self.av.id) + d) % len(ids)])
+
+    def _vfo_dragged(self, vid, f):
+        if vid != self.av.id:
+            self.select_vfo(vid)
+        self.tune(self._snap(f))   # dragging lands on the channel grid (step), like clicking
+
+    def _bw_dragged(self, bw):
+        lo, hi = MODE_DEFAULTS[self.mode]["limits"]
+        bw = float(min(max(bw, lo), hi))
+        self.bw_spin.setValue(bw / 1e3)
+
+    def _refresh_vfo_table(self):
+        t = self.vfo_table
+        t.blockSignals(True)
+        t.setRowCount(len(self.vfo_list))
+        for r, vu in enumerate(self.vfo_list.values()):
+            it = QTableWidgetItem(vu.name)
+            it.setData(Qt.ItemDataRole.UserRole, vu.id)
+            it.setForeground(pg_color(vu.color))
+            t.setItem(r, 0, it)
+            for c, txt in ((1, f"{vu.freq/1e6:.4f}"), (2, vu.mode)):
+                ci = QTableWidgetItem(txt)
+                ci.setFlags(ci.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                t.setItem(r, c, ci)
+            vol = QSlider(Qt.Orientation.Horizontal, minimum=0, maximum=100, value=vu.volume)
+            vol.valueChanged.connect(lambda val, vid=vu.id: self._vfo_audio(vid, volume=val))
+            pan = QSlider(Qt.Orientation.Horizontal, minimum=-100, maximum=100, value=vu.pan)
+            pan.setFixedWidth(70)
+            pan.setToolTip("Pan left/right — put each VFO in a different ear")
+            pan.valueChanged.connect(lambda val, vid=vu.id: self._vfo_audio(vid, pan=val))
+            mute = QCheckBox()
+            mute.setChecked(vu.muted)
+            mute.toggled.connect(lambda on, vid=vu.id: self._vfo_audio(vid, muted=on))
+            t.setCellWidget(r, 3, vol)
+            t.setCellWidget(r, 4, pan)
+            t.setCellWidget(r, 5, mute)
+            if vu.id == self.av.id:
+                t.selectRow(r)
+        t.blockSignals(False)
+
+    def _update_vfo_rows(self):
+        for r in range(self.vfo_table.rowCount()):
+            it = self.vfo_table.item(r, 0)
+            vu = self.vfo_list.get(it.data(Qt.ItemDataRole.UserRole)) if it else None
+            if vu:
+                out = not getattr(self, "_inband", {}).get(vu.id, True)
+                self.vfo_table.item(r, 1).setText(f"{vu.freq/1e6:.4f}" + ("  (outside window — silent)" if out else ""))
+                self.vfo_table.item(r, 2).setText(vu.mode)
+
+    def _vfo_audio(self, vid, volume=None, pan=None, muted=None):
+        vu = self.vfo_list[vid]
+        if volume is not None:
+            vu.volume = volume
+        if pan is not None:
+            vu.pan = pan
+        if muted is not None:
+            vu.muted = muted
+        self.engine.set_vfo_audio(vid, volume=(vu.volume / 100) ** 2, pan=vu.pan / 100, muted=vu.muted)
+
+    def _vfo_table_selected(self):
+        r = self.vfo_table.currentRow()
+        it = self.vfo_table.item(r, 0) if r >= 0 else None
+        if it:
+            self.select_vfo(it.data(Qt.ItemDataRole.UserRole))
+
+    def _vfo_renamed(self, it):
+        if it.column() == 0:
+            vu = self.vfo_list.get(it.data(Qt.ItemDataRole.UserRole))
+            if vu:
+                vu.name = it.text().strip() or vu.name
+                self._update_tuning_ui()
+
+    def _rig_toggle(self, on):
+        if on:
+            from .rigctl import is_local_host
+            host = self.rig_host.text().strip() or "127.0.0.1"
+            if not is_local_host(host) and QMessageBox.warning(
+                    self, "rigctl — open to the network?",
+                    f"With Host set to <b>{host}</b>, other computers on your network can connect "
+                    "and change Skywave's frequency and mode. The rigctl protocol has no password.<br><br>"
+                    "Only do this on a network you trust, and never forward this port on your router.<br><br>"
+                    "Use <b>127.0.0.1</b> if the programs that need it run on this PC.",
+                    QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Cancel) != QMessageBox.StandardButton.Ok:
+                self.rig_btn.setChecked(False)
+                return
+            try:
+                self.rig.start(self.rig_host.text().strip() or "127.0.0.1", self.rig_port.value())
+                self.rig_btn.setText("Stop server")
+            except OSError as e:
+                self.rig_btn.setChecked(False)
+                QMessageBox.warning(self, "rigctl", f"Couldn't start server: {e}")
+        else:
+            self.rig.stop()
+            self.rig_btn.setText("Start server")
+            self.rig_status.setText("Stopped")
+
+    def _rig_mode(self, mode, pb):
+        if pb > 0:
+            lo, hi = MODE_DEFAULTS[mode]["limits"]
+            self.bw[mode] = float(min(max(pb, lo), hi))
+        self.set_mode(mode)
+
+    def _build_bookmarks_tab(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        self.bm_filter = QLineEdit(placeholderText="Filter bookmarks…")
+        self.bm_filter.textChanged.connect(self._refresh_bookmarks)
+        v.addWidget(self.bm_filter)
+        self.bm_tree = QTreeWidget()
+        self.bm_tree.setHeaderLabels(["Name", "MHz", "Mode", "BW"])
+        self.bm_tree.setRootIsDecorated(True)
+        self.bm_tree.setAlternatingRowColors(True)
+        self.bm_tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.bm_tree.itemDoubleClicked.connect(self._bm_activate)
+        self.bm_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.bm_tree.customContextMenuRequested.connect(self._bm_menu)
+        v.addWidget(self.bm_tree, 1)
+        h = QHBoxLayout()
+        for txt, fn in (("Add current", self.bookmark_current), ("Edit", self._bm_edit),
+                        ("Delete", self._bm_delete), ("Import…", self._bm_import), ("Export…", self._bm_export)):
+            b = QPushButton(txt)
+            b.clicked.connect(fn)
+            h.addWidget(b)
+        v.addLayout(h)
+        hint = QLabel("Double-click to tune · Ctrl+D bookmarks the current frequency · PgUp/PgDn steps through bookmarks")
+        hint.setWordWrap(True)
+        hint.setObjectName("dim")
+        v.addWidget(hint)
+        self._refresh_bookmarks()
+        return w
+
+    def _build_scanner_tab(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        src = QGroupBox("What to scan")
+        sg = QGridLayout(src)
+        self.scan_range_rb = QRadioButton("Frequency range")
+        self.scan_bm_rb = QRadioButton("Bookmark groups")
+        self.scan_range_rb.setChecked(True)
+        sg.addWidget(self.scan_range_rb, 0, 0, 1, 2)
+        self.scan_preset = QComboBox()
+        self.scan_preset.addItem("— Preset —")
+        for p in SCAN_PRESETS:
+            self.scan_preset.addItem(p[0], p)
+        self.scan_preset.currentIndexChanged.connect(self._scan_preset)
+        sg.addWidget(self.scan_preset, 1, 0, 1, 4)
+        self.scan_start = QDoubleSpinBox(decimals=4, minimum=24, maximum=1766, suffix=" MHz", value=162.4)
+        self.scan_stop = QDoubleSpinBox(decimals=4, minimum=24, maximum=1766, suffix=" MHz", value=162.55)
+        self.scan_step = QDoubleSpinBox(decimals=3, minimum=0.1, maximum=1000, suffix=" kHz", value=25)
+        self.scan_mode = QComboBox()
+        self.scan_mode.addItems(MODES)
+        self.scan_mode.setCurrentText("NFM")
+        self.scan_bw = QDoubleSpinBox(decimals=2, minimum=0.1, maximum=220, suffix=" kHz", value=12.5)
+        for i, (lbl, wd) in enumerate((("From", self.scan_start), ("To", self.scan_stop), ("Step", self.scan_step),
+                                       ("Mode", self.scan_mode), ("BW", self.scan_bw))):
+            sg.addWidget(QLabel(lbl), 2 + i // 2, (i % 2) * 2)
+            sg.addWidget(wd, 2 + i // 2, (i % 2) * 2 + 1)
+        sg.addWidget(self.scan_bm_rb, 5, 0, 1, 2)
+        self.scan_groups = QListWidget()
+        self.scan_groups.setMaximumHeight(90)
+        sg.addWidget(self.scan_groups, 6, 0, 1, 4)
+        v.addWidget(src)
+
+        opt = QGroupBox("Behaviour")
+        og = QGridLayout(opt)
+        self.scan_thr = QDoubleSpinBox(decimals=1, minimum=2, maximum=40, suffix=" dB", singleStep=1)
+        self.scan_dwell = QSpinBox(minimum=50, maximum=3000, suffix=" ms", singleStep=50)
+        self.scan_hang = QDoubleSpinBox(decimals=1, minimum=0, maximum=30, suffix=" s")
+        self.scan_hang.setToolTip("How long to stay on a channel after its signal drops, before moving on")
+        self.scan_autorec = QCheckBox("Record every hit to its own WAV")
+        self.scan_ratio = QSpinBox(minimum=10, maximum=100, suffix=" %", singleStep=10)
+        self.scan_ratio.setToolTip("Share of the channel bandwidth checked for a signal. Lower values reject\n"
+                                   "splatter from strong signals on adjacent channels.")
+        og.addWidget(QLabel("Trigger (SNR)"), 0, 0)
+        og.addWidget(self.scan_thr, 0, 1)
+        og.addWidget(QLabel("Dwell"), 0, 2)
+        og.addWidget(self.scan_dwell, 0, 3)
+        og.addWidget(QLabel("Hang time"), 1, 0)
+        og.addWidget(self.scan_hang, 1, 1)
+        og.addWidget(QLabel("Passband"), 1, 2)
+        og.addWidget(self.scan_ratio, 1, 3)
+        og.addWidget(self.scan_autorec, 2, 0, 1, 4)
+        v.addWidget(opt)
+
+        h = QHBoxLayout()
+        self.scan_btn = QPushButton("▶ Scan  (F5)")
+        self.scan_btn.setCheckable(True)
+        self.scan_btn.setObjectName("power")
+        self.scan_btn.setToolTip("F5: start scanning, then pause / resume on the same key")
+        self.scan_btn.clicked.connect(self._scan_button)
+        self.scan_stop_btn = QPushButton("■ Stop")
+        self.scan_stop_btn.setToolTip("Stop scanning (Shift+F5). Tuning by hand also stops it.")
+        self.scan_stop_btn.clicked.connect(lambda: self._scan_toggle(False))
+        self.scan_stop_btn.setEnabled(False)
+        skip = QPushButton("Skip")
+        skip.setToolTip("Move on to the next channel (resumes if paused)")
+        skip.clicked.connect(self._scan_skip)
+        lock = QPushButton("Lock out")
+        lock.setToolTip("Never stop on the current frequency again (this session)")
+        lock.clicked.connect(self._lockout)
+        self.unlock_btn = QPushButton("Clear lockouts")
+        self.unlock_btn.clicked.connect(self._clear_lockouts)
+        h.addWidget(self.scan_btn, 3)
+        h.addWidget(self.scan_stop_btn, 1)
+        v.addLayout(h)
+        h2 = QHBoxLayout()
+        for b in (skip, lock, self.unlock_btn):
+            h2.addWidget(b)
+        v.addLayout(h2)
+        self.scan_status = QLabel("Idle")
+        self.scan_status.setObjectName("dim")
+        v.addWidget(self.scan_status)
+
+        v.addWidget(QLabel("Activity log"))
+        self.hit_table = QTableWidget(0, 6)
+        self.hit_table.setHorizontalHeaderLabels(["Time", "MHz", "Label", "Mode", "Peak", "Dur"])
+        hh = self.hit_table.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.hit_table.verticalHeader().setVisible(False)
+        self.hit_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.hit_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.hit_table.cellDoubleClicked.connect(self._hit_activate)
+        v.addWidget(self.hit_table, 1)
+        h2 = QHBoxLayout()
+        b = QPushButton("Export CSV…")
+        b.clicked.connect(self._export_hits)
+        c = QPushButton("Clear")
+        c.clicked.connect(lambda: (self.hits.clear(), self.hit_table.setRowCount(0)))
+        h2.addWidget(b)
+        h2.addWidget(c)
+        h2.addStretch(1)
+        v.addLayout(h2)
+        return w
+
+    def _build_record_tab(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        f = QHBoxLayout()
+        self.rec_dir = QLineEdit()
+        f.addWidget(self.rec_dir, 1)
+        b = QPushButton("…")
+        b.setFixedWidth(30)
+        b.clicked.connect(self._choose_rec_dir)
+        f.addWidget(b)
+        v.addWidget(QLabel("Folder"))
+        v.addLayout(f)
+        self.rec_audio_btn = QPushButton("●  Record audio  (Ctrl+R)")
+        self.rec_audio_btn.setCheckable(True)
+        self.rec_audio_btn.setObjectName("rec")
+        self.rec_audio_btn.clicked.connect(self._rec_audio)
+        self.rec_iq_btn = QPushButton("●  Record raw IQ")
+        self.rec_iq_btn.setCheckable(True)
+        self.rec_iq_btn.setObjectName("rec")
+        self.rec_iq_btn.setToolTip("Records the full sampled bandwidth. 2.4 Msps ≈ 9.6 MB per second.\n"
+                                   "Play it back later with Radio → Source → IQ file and tune around.")
+        self.rec_iq_btn.clicked.connect(self._rec_iq)
+        v.addWidget(self.rec_audio_btn)
+        self.rec_gate = QCheckBox("Audio: only write while squelch is open (skips dead air)")
+        self.rec_gate.toggled.connect(lambda on: setattr(self.engine, "rec_gate", on))
+        v.addWidget(self.rec_gate)
+        v.addWidget(self.rec_iq_btn)
+        self.rec_info = QLabel("")
+        self.rec_info.setObjectName("dim")
+        v.addWidget(self.rec_info)
+        v.addWidget(QLabel("Recordings this session"))
+        self.rec_list = QListWidget()
+        self.rec_list.itemDoubleClicked.connect(self._open_recording)
+        v.addWidget(self.rec_list, 1)
+        h = QHBoxLayout()
+        o = QPushButton("Open folder")
+        o.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(self.rec_dir.text())))
+        pl = QPushButton("Play selected IQ")
+        pl.setToolTip("Switch the source to the selected IQ recording")
+        pl.clicked.connect(self._play_selected_iq)
+        h.addWidget(o)
+        h.addWidget(pl)
+        v.addLayout(h)
+
+        ts = QGroupBox("Time-shift (instant replay)")
+        tg = QGridLayout(ts)
+        tip = QLabel("Skywave always keeps the last few minutes of audio in memory, so a call you just "
+                     "heard can still be saved.")
+        tip.setWordWrap(True)
+        tip.setObjectName("dim")
+        tg.addWidget(tip, 0, 0, 1, 4)
+        tg.addWidget(QLabel("Keep"), 1, 0)
+        self.ts_len = QComboBox()
+        for name, sec in (("Off", 0), ("30 s", 30), ("1 min", 60), ("2 min", 120), ("5 min", 300), ("10 min", 600)):
+            self.ts_len.addItem(name, sec)
+        self.ts_len.currentIndexChanged.connect(lambda: self.engine.timeshift.resize(self.ts_len.currentData()))
+        tg.addWidget(self.ts_len, 1, 1)
+        for i, (lbl, sec) in enumerate((("Save 30 s", 30), ("Save 2 min", 120), ("Save all", 10_000))):
+            b = QPushButton(lbl)
+            b.clicked.connect(lambda _, sec=sec: self.save_timeshift(sec))
+            tg.addWidget(b, 2, i)
+        v.addWidget(ts)
+
+        sc = QGroupBox("Recording scheduler")
+        sv = QVBoxLayout(sc)
+        self.sched_table = QTableWidget(0, 5)
+        self.sched_table.setHorizontalHeaderLabels(["Name", "Next run", "Min", "MHz", "Repeat"])
+        hh = self.sched_table.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.sched_table.verticalHeader().setVisible(False)
+        self.sched_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.sched_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.sched_table.setMinimumHeight(110)
+        self.sched_table.cellDoubleClicked.connect(lambda r, c: self._sched_edit())
+        sv.addWidget(self.sched_table)
+        sh = QHBoxLayout()
+        for txt, fn in (("Add (current freq)…", self._sched_add), ("Edit…", self._sched_edit),
+                        ("Delete", self._sched_delete)):
+            b = QPushButton(txt)
+            b.clicked.connect(fn)
+            sh.addWidget(b)
+        sv.addLayout(sh)
+        self.sched_status = QLabel("No scheduled recordings")
+        self.sched_status.setObjectName("dim")
+        self.sched_status.setWordWrap(True)
+        sv.addWidget(self.sched_status)
+        v.addWidget(sc)
+        self._sched_timer = QTimer(self, interval=1000, timeout=self._sched_tick)
+        self._sched_timer.start()
+        return w
+
+    def _scroll(self, w):
+        sa = QScrollArea()
+        sa.setWidget(w)
+        sa.setWidgetResizable(True)
+        sa.setFrameShape(QScrollArea.Shape.NoFrame)
+        return sa
+
+    def _build_map_page(self):
+        from PyQt6.QtWidgets import QToolButton
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(0, 4, 0, 0)
+        bar = QHBoxLayout()
+        bar.addWidget(QLabel("Show"))
+        self.map_age = QComboBox()
+        for name, sec in (("last 30 min", 1800), ("last hour", 3600), ("last 3 hours", 10800),
+                          ("last 12 hours", 43200), ("last 24 hours", 86400), ("everything", 0)):
+            self.map_age.addItem(name, sec)
+        self.map_age.currentIndexChanged.connect(self._map_refresh)
+        bar.addWidget(self.map_age)
+        self.map_filter = QLineEdit(placeholderText="Find station…")
+        self.map_filter.setMaximumWidth(160)
+        self.map_filter.setMinimumWidth(80)
+        self.map_filter.textChanged.connect(self._map_refresh)
+        self.map_filter.returnPressed.connect(self._map_find)
+        bar.addWidget(self.map_filter)
+        self.map_tracks = QCheckBox("Tracks")
+        self.map_labels = QCheckBox("Labels")
+        self.map_rings = QCheckBox("Rings")
+        self.map_follow = QCheckBox("Follow")
+        self.map_follow.setToolTip("Keep the selected (moving) station centred")
+        for cb in (self.map_tracks, self.map_labels, self.map_rings, self.map_follow):
+            cb.setChecked(cb is not self.map_follow)
+            cb.toggled.connect(self._map_opts)
+            bar.addWidget(cb)
+        fit = QPushButton("Fit all")
+        fit.clicked.connect(self._map_fit)
+        bar.addWidget(fit)
+        homeb = QPushButton("Home")
+        homeb.setToolTip("Centre on your home location (right-click the map to set it)")
+        homeb.clicked.connect(self._map_go_home)
+        bar.addWidget(homeb)
+        bar.addStretch(1)
+        self.map_count = QLabel("")
+        self.map_count.setObjectName("dim")
+        from PyQt6.QtWidgets import QSizePolicy
+        self.map_count.setMinimumWidth(1)          # growing counts must not widen the window
+        self.map_count.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        bar.addWidget(self.map_count)
+        more = QToolButton()
+        more.setText("Map ▾")
+        more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        mm = QMenu(more)
+        self.map_dim_actions = {}
+        for name, val in (("Bright map", 0), ("Dimmed map", 80), ("Dark map", 150)):
+            a = mm.addAction(name, lambda val=val: self._map_set_dim(val))
+            a.setCheckable(True)
+            self.map_dim_actions[val] = a
+        mm.addSeparator()
+        mm.addAction("Set home location…", self._map_set_home_dialog)
+        mm.addAction("Tile server…", self._map_tile_server)
+        mm.addAction("Clear tile cache", lambda: self.map.clear_cache())
+        mm.addSeparator()
+        mm.addAction("Export stations (CSV)…", self._map_export)
+        mm.addAction("Forget all stations", self._map_clear)
+        more.setMenu(mm)
+        bar.addWidget(more)
+        v.addLayout(bar)
+
+        sp = QSplitter(Qt.Orientation.Horizontal)
+        self.map = TileMap(os.path.join(store.HOME, "tiles"))
+        self.map.dist_brg = self.aprs.dist_brg
+        self.map.stationClicked.connect(self._map_station_clicked)
+        self.map.homeRequested.connect(self._map_set_home)
+        sp.addWidget(self.map)
+        self.st_table = QTableWidget(0, 7)
+        self.st_table.setHorizontalHeaderLabels(["Station", "Heard", "Type", "Dist", "Speed", "Pkts", "Comment"])
+        hh = self.st_table.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        self.st_table.verticalHeader().setVisible(False)
+        self.st_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.st_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.st_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.st_table.setSortingEnabled(False)
+        self.st_table.cellClicked.connect(self._st_row_clicked)
+        self.st_table.cellDoubleClicked.connect(self._st_row_dbl)
+        sp.addWidget(self.st_table)
+        sp.setStretchFactor(0, 3)
+        sp.setStretchFactor(1, 2)
+        sp.setSizes([700, 420])
+        v.addWidget(sp, 1)
+        self._map_timer = QTimer(self, interval=5000, timeout=self._map_refresh)
+        self._map_timer.start()
+        self._map_soon = QTimer(self, singleShot=True, interval=300, timeout=self._map_refresh)
+        self._map_save_timer = QTimer(self, interval=60_000, timeout=lambda: self.aprs.save())
+        self._map_save_timer.start()
+        return w
+
+    # ---------------------------------------------------------------- APRS map
+    def _map_visible(self):
+        age = self.map_age.currentData() or None
+        flt = self.map_filter.text().strip().upper()
+        sts = self.aprs.visible(age)
+        if flt:
+            sts = [s for s in sts if flt in s.key.upper() or flt in s.src.upper() or flt in s.comment.upper()]
+        return sts
+
+    def _map_refresh(self):
+        sts = self._map_visible()
+        self.map.set_stations(sts, self.map_age.currentData() or None)
+        if self.map_follow.isChecked() and self.map.selected:
+            st = self.aprs.stations.get(self.map.selected)
+            if st:
+                self.map.set_view(st.lat, st.lon)
+        now = time.time()
+        sts = sorted(sts, key=lambda s: -s.last)
+        t = self.st_table
+        sel = self.map.selected
+        t.blockSignals(True)
+        t.setRowCount(len(sts))
+        for r, st in enumerate(sts):
+            d, b = self.aprs.dist_brg(st)
+            spd = f"{st.speed_mph:.0f} mph {compass(st.course)}" if st.speed_mph and st.speed_mph > 1 and st.course is not None else ""
+            vals = [st.key, ago(now - st.last), st.symbol_name or st.symbol,
+                    "" if d is None else f"{d:.1f} mi {compass(b)}", spd, str(st.count), st.comment]
+            for c, val in enumerate(vals):
+                it = QTableWidgetItem(val)
+                if c == 0:
+                    it.setData(Qt.ItemDataRole.UserRole, st.key)
+                    from .mapview import CAT_COLORS
+                    it.setForeground(QColor(CAT_COLORS.get(st.category, "#b0bec5")))
+                t.setItem(r, c, it)
+            if st.key == sel:
+                t.selectRow(r)
+        t.blockSignals(False)
+        total = len(self.aprs.stations)
+        moving = sum(1 for s in sts if s.moving())
+        self.map_count.setText(f"{len(sts)} shown · {moving} moving · {total} known")
+
+    def _map_opts(self, *_):
+        self.map.show_tracks = self.map_tracks.isChecked()
+        self.map.show_labels = self.map_labels.isChecked()
+        self.map.show_rings = self.map_rings.isChecked()
+        self._map_refresh()
+
+    def _map_set_dim(self, val):
+        self.map.dim = val
+        for v, a in self.map_dim_actions.items():
+            a.setChecked(v == val)
+        self.map.update()
+
+    def _map_fit(self):
+        pts = [(s.lat, s.lon) for s in self._map_visible()]
+        if self.aprs.home:
+            pts.append(self.aprs.home)
+        if pts:
+            self.map.fit(pts)
+
+    def _map_go_home(self):
+        if self.aprs.home:
+            self.map.set_view(*self.aprs.home, max(self.map.zoom, 10))
+        else:
+            QMessageBox.information(self, "Home location", "Right-click the map where you are and choose "
+                                    "“Set my home location here” (or use Map ▾ → Set home location…).")
+
+    def _map_set_home(self, lat, lon):
+        self.aprs.home = (lat, lon)
+        self.map.home = (lat, lon)
+        self._map_refresh()
+        self.statusBar().showMessage(f"Home set to {lat:.5f}, {lon:.5f}", 4000)
+
+    def _map_set_home_dialog(self):
+        from PyQt6.QtWidgets import QInputDialog
+        cur = self.aprs.home or (self.map.lat, self.map.lon)
+        txt, ok = QInputDialog.getText(self, "Home location", "Latitude, longitude (decimal degrees):",
+                                       text=f"{cur[0]:.5f}, {cur[1]:.5f}")
+        if ok:
+            try:
+                la, lo = (float(x) for x in txt.replace(";", ",").split(",")[:2])
+                if not (-90 <= la <= 90 and -180 <= lo <= 180):
+                    raise ValueError
+            except ValueError:
+                QMessageBox.warning(self, "Home location", "Enter it like: 34.95300, -120.43570")
+                return
+            self._map_set_home(la, lo)
+            self.map.set_view(la, lo, max(self.map.zoom, 9))
+
+    def _map_tile_server(self):
+        from PyQt6.QtWidgets import QInputDialog
+        txt, ok = QInputDialog.getText(
+            self, "Tile server", "Tile URL template ({z}/{x}/{y}).\nDefault is OpenStreetMap; tiles are cached "
+            "on disk so areas you've viewed work offline.", text=self.map.url)
+        if ok:
+            self.map.url = txt.strip() or DEFAULT_TILES
+            self.map.tiles.clear()
+            self.map.failed.clear()
+            self.map.update()
+
+    def _map_station_clicked(self, key):
+        self._map_refresh()
+
+    def _st_row_clicked(self, r, c):
+        it = self.st_table.item(r, 0)
+        if it:
+            key = it.data(Qt.ItemDataRole.UserRole)
+            st = self.aprs.stations.get(key)
+            self.map.select(key)
+            if st:
+                self.map.set_view(st.lat, st.lon)
+
+    def _st_row_dbl(self, r, c):
+        it = self.st_table.item(r, 0)
+        st = self.aprs.stations.get(it.data(Qt.ItemDataRole.UserRole)) if it else None
+        if st:
+            self.map.select(st.key)
+            self.map.set_view(st.lat, st.lon, max(self.map.zoom, 13))
+
+    def _map_find(self):
+        sts = self._map_visible()
+        if sts:
+            st = max(sts, key=lambda s: s.last)
+            self.map.select(st.key)
+            self.map.set_view(st.lat, st.lon, max(self.map.zoom, 12))
+
+    def show_station(self, key):
+        st = self.aprs.stations.get(key)
+        if not st:
+            return False
+        self.main_tabs.setCurrentIndex(1)
+        if self.map_age.currentData() and time.time() - st.last > self.map_age.currentData():
+            self.map_age.setCurrentIndex(self.map_age.count() - 1)
+        self.map.select(st.key)
+        self.map.set_view(st.lat, st.lon, max(self.map.zoom, 12))
+        self._map_refresh()
+        return True
+
+    def _map_export(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Export APRS stations", "aprs_stations.csv", "CSV (*.csv)")
+        if not path:
+            return
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            wr = csv.writer(fh)
+            wr.writerow(["station", "sent_by", "last_heard", "lat", "lon", "type", "speed_mph", "course",
+                         "alt_ft", "packets", "dist_mi", "comment"])
+            for st in sorted(self.aprs.stations.values(), key=lambda s: -s.last):
+                d, _ = self.aprs.dist_brg(st)
+                wr.writerow([st.key, st.src, time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.last)),
+                             f"{st.lat:.6f}", f"{st.lon:.6f}", st.symbol_name, st.speed_mph or "", st.course or "",
+                             st.alt_ft or "", st.count, "" if d is None else f"{d:.2f}", st.comment])
+
+    def _map_clear(self):
+        if QMessageBox.question(self, "Forget stations",
+                                "Remove all APRS stations and tracks from the map?") == QMessageBox.StandardButton.Yes:
+            self.aprs.clear()
+            self.aprs.save()
+            self.map.select(None)
+            self._map_refresh()
+
+    def _build_decode_tab(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        hint = QLabel("Set a VFO's Decoder (toolbar) to APRS, e.g. on 144.390 MHz NFM. Add a second VFO to "
+                      "decode in the background while you listen elsewhere.")
+        hint.setWordWrap(True)
+        hint.setObjectName("dim")
+        v.addWidget(hint)
+        self.pkt_table = QTableWidget(0, 7)
+        self.pkt_table.setHorizontalHeaderLabels(["Time", "From", "To / path", "Type", "Lat", "Lon", "Info"])
+        hh = self.pkt_table.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        self.pkt_table.verticalHeader().setVisible(False)
+        self.pkt_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.pkt_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.pkt_table.cellDoubleClicked.connect(self._pkt_show_on_map)
+        v.addWidget(self.pkt_table, 1)
+        h = QHBoxLayout()
+        self.pkt_count = QLabel("0 packets")
+        self.pkt_count.setObjectName("dim")
+        h.addWidget(self.pkt_count)
+        h.addStretch(1)
+        ex = QPushButton("Export…")
+        ex.clicked.connect(self._export_packets)
+        cl = QPushButton("Clear")
+        cl.clicked.connect(lambda: (self.packets.clear(), self.pkt_table.setRowCount(0),
+                                    self.pkt_count.setText("0 packets")))
+        h.addWidget(ex)
+        h.addWidget(cl)
+        v.addLayout(h)
+        tip = QLabel("Double-click a packet to show the station on the APRS Map (Ctrl+M). Every packet is also "
+                     "appended to packets.log in the settings folder (TNC2 format, readable by most APRS tools).")
+        tip.setWordWrap(True)
+        tip.setObjectName("dim")
+        v.addWidget(tip)
+        return w
+
+    def _build_display_tab(self):
+        w = QWidget()
+        f = QFormLayout(w)
+        self.fft_combo = QComboBox()
+        for n in (1024, 2048, 4096, 8192, 16384):
+            self.fft_combo.addItem(f"{n}", n)
+        self.fft_combo.currentIndexChanged.connect(
+            lambda: self.engine.set_fft(size=self.fft_combo.currentData()))
+        f.addRow("FFT size", self.fft_combo)
+        self.avg_slider = QSlider(Qt.Orientation.Horizontal, minimum=0, maximum=95)
+        self.avg_slider.valueChanged.connect(lambda v: self.engine.set_fft(avg=v / 100))
+        f.addRow("Averaging", self.avg_slider)
+        self.db_min = QSpinBox(minimum=-160, maximum=0, suffix=" dB")
+        self.db_max = QSpinBox(minimum=-150, maximum=20, suffix=" dB")
+        self.db_min.valueChanged.connect(self._db_changed)
+        self.db_max.valueChanged.connect(self._db_changed)
+        f.addRow("Spectrum floor", self.db_min)
+        f.addRow("Spectrum top", self.db_max)
+        self.wf_auto = QCheckBox("Auto-level waterfall to noise floor")
+        self.wf_auto.toggled.connect(lambda on: setattr(self.view, "wf_auto", on))
+        f.addRow(self.wf_auto)
+        self.cmap = QComboBox()
+        self.cmap.addItems(["inferno", "viridis", "plasma", "magma", "CET-L4", "CET-R4", "CET-L17"])
+        self.cmap.currentTextChanged.connect(self.view.set_colormap)
+        f.addRow("Waterfall colours", self.cmap)
+        self.show_bands = QCheckBox("Show band plan")
+        self.show_bands.toggled.connect(lambda on: self.view.set_overlays(bands=on))
+        self.show_bms = QCheckBox("Show bookmarks on spectrum")
+        self.show_bms.toggled.connect(lambda on: self.view.set_overlays(bookmarks=on))
+        self.peak_hold = QCheckBox("Peak hold")
+        self.peak_hold.toggled.connect(self.view.set_peak_hold)
+        self.wf_toggle = QCheckBox("Show waterfall  (Home)")
+        self.wf_toggle.setChecked(True)
+        self.wf_toggle.toggled.connect(self.view.set_waterfall_visible)
+        for c in (self.show_bands, self.show_bms, self.wf_toggle, self.peak_hold):
+            f.addRow(c)
+        self.tmarks = QCheckBox("Waterfall time stamps")
+        self.tmarks.toggled.connect(lambda on: setattr(self.view, "time_marks", on))
+        f.addRow(self.tmarks)
+        self.show_audio = QCheckBox("Audio spectrum panel")
+        self.show_audio.toggled.connect(self._bottom_panels)
+        self.show_hist = QCheckBox("Signal history panel")
+        self.show_hist.toggled.connect(self._bottom_panels)
+        f.addRow(self.show_audio)
+        f.addRow(self.show_hist)
+        self.meter_mode = QComboBox()
+        self.meter_mode.addItem("SNR + dBFS", "snr")
+        self.meter_mode.addItem("S-units + dBm", "s")
+        self.meter_mode.currentIndexChanged.connect(
+            lambda: setattr(self.meter, "mode", self.meter_mode.currentData()))
+        f.addRow("Signal meter", self.meter_mode)
+        cal = QPushButton("Calibrate S-meter…")
+        cal.setToolTip("Tune a signal of known strength (e.g. from a signal generator) and enter its level")
+        cal.clicked.connect(self._calibrate_meter)
+        f.addRow(cal)
+        self.peak_decay = QDoubleSpinBox(decimals=1, minimum=0, maximum=10, suffix=" dB/frame", singleStep=0.1)
+        self.peak_decay.setToolTip("How fast the peak-hold trace falls back (0 = hold forever)")
+        self.peak_decay.valueChanged.connect(lambda v: setattr(self.view, "peak_decay", v))
+        f.addRow("Peak decay", self.peak_decay)
+        clr = QPushButton("Clear waterfall")
+        clr.clicked.connect(self.view.clear_waterfall)
+        zm = QPushButton("Reset zoom  (Ctrl+0)")
+        zm.clicked.connect(self.view.reset_zoom)
+        f.addRow(clr)
+        f.addRow(zm)
+        hint = QLabel("Mouse: click to tune · drag the red line · wheel tunes by step "
+                      "(Shift ×10) · Ctrl+wheel zooms · drag to pan · right-click for menu")
+        hint.setWordWrap(True)
+        hint.setObjectName("dim")
+        f.addRow(hint)
+        return w
+
+    def _build_radio_tab(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        g = QGroupBox("Source")
+        f = QFormLayout(g)
+        self.src_combo = QComboBox()
+        self.src_combo.addItems(SOURCES)
+        self.src_combo.currentTextChanged.connect(self._source_fields)
+        f.addRow("Type", self.src_combo)
+        self.dev_idx = QSpinBox(minimum=0, maximum=8)
+        f.addRow("USB device #", self.dev_idx)
+        self.tcp_host = QLineEdit()
+        self.tcp_port = QSpinBox(minimum=1, maximum=65535)
+        f.addRow("rtl_tcp host", self.tcp_host)
+        f.addRow("rtl_tcp port", self.tcp_port)
+        fh = QHBoxLayout()
+        self.iq_path = QLineEdit()
+        bb = QPushButton("…")
+        bb.setFixedWidth(30)
+        bb.clicked.connect(self._choose_iq)
+        fh.addWidget(self.iq_path)
+        fh.addWidget(bb)
+        f.addRow("IQ file", fh)
+        self.rate_combo = QComboBox()
+        for r in SAMPLE_RATES:
+            self.rate_combo.addItem(f"{r/1e6:.3f} Msps", r)
+        f.addRow("Sample rate", self.rate_combo)
+        self.ppm = QSpinBox(minimum=-200, maximum=200, suffix=" ppm")
+        self.ppm.valueChanged.connect(lambda p: self.engine.set_ppm(p))
+        f.addRow("Freq correction", self.ppm)
+        ap = QPushButton("Apply && restart source")
+        ap.clicked.connect(self.restart_radio)
+        f.addRow(ap)
+        v.addWidget(g)
+        self._src_rows = (self.dev_idx, self.tcp_host, self.tcp_port, self.iq_path)
+
+        d = QGroupBox("Demodulator")
+        df = QFormLayout(d)
+        self.auto_mode = QCheckBox("Pick mode/bandwidth/step automatically from the band plan")
+        df.addRow(self.auto_mode)
+        self.stereo = QCheckBox("FM stereo decoding")
+        self.stereo.toggled.connect(lambda on: self.engine.set_demod(stereo=on))
+        df.addRow(self.stereo)
+        self.deemph = QComboBox()
+        self.deemph.addItem("75 µs (Americas)", 75)
+        self.deemph.addItem("50 µs (Europe/elsewhere)", 50)
+        self.deemph.currentIndexChanged.connect(lambda: self.engine.set_demod(deemph_us=self.deemph.currentData()))
+        df.addRow("FM de-emphasis", self.deemph)
+        self.tone_filter = QCheckBox("NFM: filter out CTCSS/DCS sub-audible tones")
+        self.tone_filter.toggled.connect(lambda on: self.engine.set_demod(tone_filter=on))
+        df.addRow(self.tone_filter)
+        self.rds_cb = QCheckBox("WFM: decode RDS (station name, RadioText, call sign)")
+        self.rds_cb.toggled.connect(lambda on: self.engine.set_demod(rds=on))
+        df.addRow(self.rds_cb)
+        self.nb_combo = QComboBox()
+        self.nb_combo.addItems(["Off", "Light", "Medium", "Strong", "Aggressive"])
+        self.nb_combo.setToolTip("Blanks short impulses (ignition, power-line clicks) before the channel filter.\n"
+                                 "Works on AM, USB, LSB and CW.")
+        self.nb_combo.currentIndexChanged.connect(
+            lambda i: self.engine.set_demod(nb_level=[0, 14, 9, 6, 4][i]))
+        df.addRow("Noise blanker", self.nb_combo)
+        v.addWidget(d)
+
+        rg = QGroupBox("rigctl server (gpredict, WSJT-X, fldigi…)")
+        rf = QGridLayout(rg)
+        self.rig_host = QLineEdit()
+        self.rig_port = QSpinBox(minimum=1, maximum=65535)
+        self.rig_btn = QPushButton("Start server")
+        self.rig_btn.setCheckable(True)
+        self.rig_btn.setObjectName("power")
+        self.rig_btn.clicked.connect(self._rig_toggle)
+        self.rig_status = QLabel("Stopped")
+        self.rig_status.setObjectName("dim")
+        self.rig.status.connect(self.rig_status.setText)
+        rf.addWidget(QLabel("Host"), 0, 0)
+        rf.addWidget(self.rig_host, 0, 1)
+        rf.addWidget(QLabel("Port"), 0, 2)
+        rf.addWidget(self.rig_port, 0, 3)
+        rf.addWidget(self.rig_btn, 1, 0, 1, 2)
+        rf.addWidget(self.rig_status, 1, 2, 1, 2)
+        v.addWidget(rg)
+
+        ag = QGroupBox("Audio output")
+        agl = QGridLayout(ag)
+        self.audio_dev = QComboBox()
+        self.audio_dev.setToolTip("Where Skywave plays sound. 'System default' follows Windows/Linux sound settings.")
+        agl.addWidget(QLabel("Device"), 0, 0)
+        agl.addWidget(self.audio_dev, 0, 1, 1, 3)
+        b1 = QPushButton("Test tone")
+        b1.setToolTip("Play a 1-second beep on the selected device")
+        b1.clicked.connect(lambda: self.engine.audio.test_tone())
+        b2 = QPushButton("Reconnect / refresh list")
+        b2.setToolTip("Use after plugging in or switching a headset")
+        b2.clicked.connect(self._audio_refresh)
+        agl.addWidget(b1, 1, 0, 1, 2)
+        agl.addWidget(b2, 1, 2, 1, 2)
+        self.audio_status = QLabel("")
+        self.audio_status.setObjectName("dim")
+        self.audio_status.setWordWrap(True)
+        agl.addWidget(self.audio_status, 2, 0, 1, 4)
+        v.addWidget(ag)
+        self._fill_audio_devices()
+        self.audio_dev.currentIndexChanged.connect(self._audio_dev_changed)
+        self._audio_timer = QTimer(self, interval=2000, timeout=self._audio_tick)
+        self._audio_timer.start()
+
+        ug = QGroupBox("UDP audio streaming (multimon-ng, direwolf, dsd…)")
+        uf = QGridLayout(ug)
+        self.udp_host = QLineEdit()
+        self.udp_port = QSpinBox(minimum=1, maximum=65535)
+        self.udp_stereo = QCheckBox("Stereo")
+        self.udp_btn = QPushButton("Start streaming")
+        self.udp_btn.setCheckable(True)
+        self.udp_btn.setObjectName("power")
+        self.udp_btn.clicked.connect(self._udp_toggle)
+        uf.addWidget(QLabel("Host"), 0, 0)
+        uf.addWidget(self.udp_host, 0, 1)
+        uf.addWidget(QLabel("Port"), 0, 2)
+        uf.addWidget(self.udp_port, 0, 3)
+        uf.addWidget(self.udp_stereo, 1, 0)
+        uf.addWidget(self.udp_btn, 1, 1, 1, 3)
+        utip = QLabel("48 kHz signed 16-bit, same as Gqrx. Example (POCSAG pagers):<br>"
+                      "<code>nc -lu 7355 | sox -t raw -esigned-integer -b16 -r48000 - -esigned-integer "
+                      "-b16 -r22050 -t raw - | multimon-ng -t raw -a POCSAG1200 -</code>")
+        utip.setWordWrap(True)
+        utip.setTextFormat(Qt.TextFormat.RichText)
+        utip.setObjectName("dim")
+        uf.addWidget(utip, 2, 0, 1, 4)
+        v.addWidget(ug)
+
+        ab = QHBoxLayout()
+        about = QPushButton("About Skywave")
+        about.clicked.connect(self._about)
+        logs = QPushButton("Open settings/log folder")
+        logs.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(store.HOME)))
+        ab.addWidget(about)
+        ab.addWidget(logs)
+        v.addLayout(ab)
+        tip = QLabel(
+            "<b>Tips</b><br>• dump1090 and this app can't share one dongle — stop dump1090 first.<br>"
+            "• Remote dongle: on the machine it's plugged into run <code>rtl_tcp -a &lt;its LAN IP&gt;</code>, "
+            "then pick rtl_tcp here and enter that IP. rtl_tcp has no password: use it only on your "
+            "home network and never forward its port (1234) on your router.<br>"
+            "• Use a strong known signal (NOAA weather) to set ppm: zoom in and nudge until the carrier "
+            "sits on the red line.")
+        tip.setWordWrap(True)
+        tip.setObjectName("dim")
+        tip.setTextFormat(Qt.TextFormat.RichText)
+        v.addWidget(tip)
+        v.addStretch(1)
+        return w
+
+    # ---------------------------------------------------------------- settings
+    def _apply_settings_to_ui(self):
+        s = self.s
+        self.src_combo.setCurrentText(s["source"])
+        self.dev_idx.setValue(int(s["device_index"]))
+        self.tcp_host.setText(s["tcp_host"])
+        self.tcp_port.setValue(int(s["tcp_port"]))
+        self.iq_path.setText(s["iq_file"])
+        i = self.rate_combo.findData(int(s["sample_rate"]))
+        self.rate_combo.setCurrentIndex(i if i >= 0 else self.rate_combo.findData(2_400_000))
+        self.ppm.setValue(int(s["ppm"]))
+        self.gain_auto.setChecked(s["gain"] is None)
+        if s["gain"] is not None:
+            self.gain_slider.setValue(min(range(len(R820T_GAINS)), key=lambda k: abs(R820T_GAINS[k] - s["gain"])))
+        else:
+            self.gain_slider.setValue(len(R820T_GAINS) - 6)
+        self._gain_changed()
+        self.vol_slider.setValue(int(s["volume"]))
+        self.sq_slider.setValue(int(s["squelch"]))
+        self.fft_combo.setCurrentIndex(max(self.fft_combo.findData(int(s["fft_size"])), 0))
+        self.avg_slider.setValue(int(float(s["fft_avg"]) * 100))
+        self.db_min.setValue(int(s["db_min"]))
+        self.db_max.setValue(int(s["db_max"]))
+        self.wf_auto.setChecked(bool(s["wf_auto"]))
+        self.cmap.setCurrentText(s["colormap"])
+        self.show_bands.setChecked(bool(s["show_bands"]))
+        self.show_bms.setChecked(bool(s["show_bookmarks"]))
+        self.peak_hold.setChecked(bool(s["peak_hold"]))
+        self.auto_mode.setChecked(bool(s["auto_mode"]))
+        self.stereo.setChecked(bool(s["stereo"]))
+        self.deemph.setCurrentIndex(0 if int(s["deemph"]) == 75 else 1)
+        self.tone_filter.setChecked(bool(s["tone_filter"]))
+        self.rec_dir.setText(s["rec_dir"])
+        self.rec_gate.setChecked(bool(s["rec_gate"]))
+        self.engine.rec_gate = bool(s["rec_gate"])
+        self.scan_thr.setValue(float(s["scan_threshold"]))
+        self.scan_dwell.setValue(int(s["scan_dwell_ms"]))
+        self.scan_hang.setValue(float(s["scan_hang_s"]))
+        self.scan_autorec.setChecked(bool(s["scan_autorec"]))
+        self.scan_ratio.setValue(int(s.get("scan_ratio", 60)))
+        self.nb_combo.setCurrentIndex(int(s.get("nb_level", 0)))
+        self.rds_cb.setChecked(bool(s.get("rds", True)))
+        self.rig_host.setText(s.get("rig_host", "127.0.0.1"))
+        self.rig_port.setValue(int(s.get("rig_port", 4532)))
+        self.peak_decay.setValue(float(s.get("peak_decay", 0.3)))
+        self.wf_toggle.setChecked(bool(s.get("waterfall", True)))
+        self.tmarks.setChecked(bool(s.get("time_marks", True)))
+        self.show_audio.setChecked(bool(s.get("audio_panel", True)))
+        self.show_hist.setChecked(bool(s.get("history_panel", True)))
+        self._bottom_panels()
+        self.meter_mode.setCurrentIndex(1 if s.get("meter_mode") == "s" else 0)
+        self.meter.cal_k = float(s.get("meter_cal_k", -8.0))
+        i = self.ts_len.findData(int(s.get("timeshift", 120)))
+        self.ts_len.setCurrentIndex(i if i >= 0 else 3)
+        dev = s.get("audio_device")
+        if dev:
+            i = self.audio_dev.findData(dev)
+            if i >= 0:
+                self.audio_dev.setCurrentIndex(i)   # opens it
+        self.udp_host.setText(s.get("udp_host", "127.0.0.1"))
+        self.udp_port.setValue(int(s.get("udp_port", 7355)))
+        self.udp_stereo.setChecked(bool(s.get("udp_stereo", False)))
+        self.schedule = []
+        for d in s.get("schedule", []):
+            try:
+                self.schedule.append(ScheduleEntry.from_dict(d))
+            except Exception:
+                log.warning("bad schedule entry %r", d)
+        self._sched_refresh()
+        home = s.get("map_home")
+        if home:
+            self.aprs.home = tuple(home)
+            self.map.home = tuple(home)
+        mv = s.get("map_view")
+        if mv:
+            self.map.set_view(mv[0], mv[1], mv[2])
+        elif home:
+            self.map.set_view(home[0], home[1], 9)
+        i = self.map_age.findData(int(s.get("map_age", 10800)))
+        self.map_age.setCurrentIndex(i if i >= 0 else 2)
+        self.map_tracks.setChecked(bool(s.get("map_tracks", True)))
+        self.map_labels.setChecked(bool(s.get("map_labels", True)))
+        self.map_rings.setChecked(bool(s.get("map_rings", True)))
+        self.map.url = s.get("map_tiles", DEFAULT_TILES)
+        self._map_set_dim(int(s.get("map_dim", 80)))
+        if not mv and not home and self.aprs.stations:
+            QTimer.singleShot(300, self._map_fit)
+        self._map_refresh()
+        self._refresh_bookmarks()
+        self.engine.set_demod(stereo=self.stereo.isChecked(), deemph_us=self.deemph.currentData(),
+                              tone_filter=self.tone_filter.isChecked(), rds=self.rds_cb.isChecked(),
+                              nb_level=[0, 14, 9, 6, 4][self.nb_combo.currentIndex()])
+        self._source_fields(self.src_combo.currentText())
+
+    def _collect_settings(self):
+        s = self.s
+        s.update(
+            source=self.src_combo.currentText(), device_index=self.dev_idx.value(),
+            tcp_host=self.tcp_host.text().strip(), tcp_port=self.tcp_port.value(), iq_file=self.iq_path.text(),
+            sample_rate=self.rate_combo.currentData(), ppm=self.ppm.value(),
+            gain=None if self.gain_auto.isChecked() else R820T_GAINS[self.gain_slider.value()],
+            vfo=self._first().freq, mode=self._first().mode, bw=self._first().bw, step=self.step,
+            volume=self.vol_slider.value(), squelch=self._first().squelch, fft_size=self.fft_combo.currentData(),
+            fft_avg=self.avg_slider.value() / 100, db_min=self.db_min.value(), db_max=self.db_max.value(),
+            wf_auto=self.wf_auto.isChecked(), colormap=self.cmap.currentText(),
+            show_bands=self.show_bands.isChecked(), show_bookmarks=self.show_bms.isChecked(),
+            peak_hold=self.peak_hold.isChecked(), auto_mode=self.auto_mode.isChecked(),
+            stereo=self.stereo.isChecked(), deemph=self.deemph.currentData(),
+            tone_filter=self.tone_filter.isChecked(), rec_dir=self.rec_dir.text(),
+            rec_gate=self.rec_gate.isChecked(), scan_threshold=self.scan_thr.value(),
+            vfos=[dict(name=v.name, freq=v.freq, mode=v.mode, bw=v.bw[v.mode], volume=v.volume, pan=v.pan,
+                       muted=v.muted, squelch=v.squelch) for v in list(self.vfo_list.values())[1:]],
+            nb_level=self.nb_combo.currentIndex(), rds=self.rds_cb.isChecked(),
+            rig_host=self.rig_host.text(), rig_port=self.rig_port.value(), rig_autostart=self.rig.running,
+            peak_decay=self.peak_decay.value(), waterfall=self.wf_toggle.isChecked(),
+            scan_ratio=self.scan_ratio.value(), time_marks=self.tmarks.isChecked(),
+            map_home=list(self.aprs.home) if self.aprs.home else None,
+            map_view=[self.map.lat, self.map.lon, self.map.zoom], map_age=self.map_age.currentData(),
+            map_tracks=self.map_tracks.isChecked(), map_labels=self.map_labels.isChecked(),
+            map_rings=self.map_rings.isChecked(), map_tiles=self.map.url, map_dim=self.map.dim,
+            audio_panel=self.show_audio.isChecked(), history_panel=self.show_hist.isChecked(),
+            meter_mode=self.meter_mode.currentData(), meter_cal_k=self.meter.cal_k,
+            timeshift=self.ts_len.currentData(), audio_device=self.audio_dev.currentData(), udp_host=self.udp_host.text(), udp_port=self.udp_port.value(),
+            udp_stereo=self.udp_stereo.isChecked(), schedule=[e.to_dict() for e in self.schedule],
+            vfo_dsp=[dict(agc=v.agc, nr=v.nr, anf=v.anf, tone=v.tone, decoder=v.decoder)
+                     for v in self.vfo_list.values()],
+            scan_dwell_ms=self.scan_dwell.value(), scan_hang_s=self.scan_hang.value(),
+            scan_autorec=self.scan_autorec.isChecked(),
+            geometry=bytes(self.saveGeometry().toHex()).decode(),
+        )
+        return s
+
+    def _first(self):
+        return next(iter(self.vfo_list.values()))
+
+    def closeEvent(self, ev):
+        if self.scanner.active:
+            self.scanner.stop()
+        try:
+            if not getattr(self, "no_save", False):
+                self.aprs.save()
+                store.save_settings(self._collect_settings())
+                store.save_bookmarks(self.bookmarks)
+        except Exception as e:
+            print("Could not save settings:", e, file=sys.stderr)
+        self.rig.stop()
+        self.engine.shutdown()
+        ev.accept()
+
+    # ================================================================ radio control
+    def _make_source(self):
+        t = self.src_combo.currentText()
+        if t == "Simulator":
+            return SimulatorSource()
+        if t == "RTL-SDR (USB)":
+            return RtlSdrSource(device_index=self.dev_idx.value())
+        if t == "rtl_tcp (network)":
+            return RtlTcpSource(self.tcp_host.text().strip() or "127.0.0.1", self.tcp_port.value())
+        path = self.iq_path.text().strip()
+        if not path or not os.path.exists(path):
+            raise SourceError("Choose an IQ WAV file first (Radio tab).")
+        return IQFileSource(path)
+
+    def _power_clicked(self):
+        if self.engine.running:
+            self.stop_radio()
+        else:
+            self.start_radio()
+
+    def start_radio(self):
+        try:
+            src = self._make_source()
+            if src.tunable:
+                self.engine.fs = self.rate_combo.currentData()
+            src.gain = None if self.gain_auto.isChecked() else R820T_GAINS[self.gain_slider.value()]
+            src.ppm = self.ppm.value()
+            self.engine.vfo = self.vfo
+            self.engine.start(src)
+        except Exception as e:
+            log.warning("start failed: %s", e)
+            self.power_btn.setChecked(False)
+            self._set_power_text()
+            self.view.set_stopped(True, "Radio not started — see the message, or switch to Simulator")
+            self._start_error(str(e))
+            return
+        if not src.tunable:
+            self.vfo = self.engine.vfo
+        self._populate_gains(src.gains())
+        self.source_lbl.setText(src.name)
+        self.power_btn.setToolTip(f"Source: {src.name}")
+        self.power_btn.setChecked(True)
+        self._set_power_text()
+        self.view.set_stopped(False)
+        self._apply_demod()
+        self._update_tuning_ui()
+
+    def stop_radio(self):
+        if self.scanner.active:
+            self._scan_toggle(False)
+        self.engine.stop()
+        self.power_btn.setChecked(False)
+        self._set_power_text()
+        self.rec_audio_btn.setChecked(False)
+        self.rec_iq_btn.setChecked(False)
+        self.led_rec.set(False)
+        self.source_lbl.setText("stopped")
+        self.view.set_stopped(True)
+
+    def restart_radio(self):
+        self.stop_radio()
+        self.start_radio()
+
+    def _set_power_text(self):
+        self.power_btn.setText("■  Stop" if self.power_btn.isChecked() else "▶  Start")
+
+    def _on_failed(self, msg):
+        self.stop_radio()
+        self._start_error(msg, title="Radio stopped")
+
+    def _start_error(self, msg, title="Couldn't start radio"):
+        """Error dialog with one-click ways out: switch to the simulator, or open driver help."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(title)
+        box.setText(msg)
+        sim = box.addButton("Use Simulator", QMessageBox.ButtonRole.AcceptRole) \
+            if self.src_combo.currentText() != "Simulator" else None
+        drv = None
+        if self.src_combo.currentText() == "RTL-SDR (USB)" and sys.platform == "win32":
+            drv = box.addButton("Driver help (Zadig)", QMessageBox.ButtonRole.HelpRole)
+        box.addButton(QMessageBox.StandardButton.Ok)
+        box.exec()
+        if sim is not None and box.clickedButton() is sim:
+            self.src_combo.setCurrentText("Simulator")
+            self.start_radio()
+        elif drv is not None and box.clickedButton() is drv:
+            QDesktopServices.openUrl(QUrl("https://zadig.akeo.ie/"))
+
+    def _populate_gains(self, gains):
+        self._gains = list(gains) or R820T_GAINS
+        cur = self.gain_slider.value()
+        self.gain_slider.blockSignals(True)
+        self.gain_slider.setMaximum(len(self._gains) - 1)
+        self.gain_slider.setValue(min(cur, len(self._gains) - 1))
+        self.gain_slider.blockSignals(False)
+        self._gain_changed()
+
+    def _gain_changed(self, *_):
+        gains = getattr(self, "_gains", R820T_GAINS)
+        auto = self.gain_auto.isChecked()
+        self.gain_slider.setEnabled(not auto)
+        g = None if auto else gains[min(self.gain_slider.value(), len(gains) - 1)]
+        self.gain_lbl.setText("auto" if g is None else f"{g:.1f} dB")
+        self.meter.rf_gain = 40.0 if g is None else float(g)
+        self.engine.set_gain(g)
+
+    def _vol_changed(self, v):
+        self.engine.audio.volume = (v / 100.0) ** 2 * 1.5
+
+    def _sq_changed(self, v):
+        self.av.squelch = int(v)
+        self.engine.set_vfo_audio(self.av.id, squelch=float(v))
+        self.sq_lbl.setText("Off" if v == 0 else f"{v} dB")
+
+    def _db_changed(self, *_):
+        lo, hi = self.db_min.value(), self.db_max.value()
+        if hi - lo < 10:
+            hi = lo + 10
+        self.view.set_db_range(lo, hi)
+
+    def _source_fields(self, t):
+        vis = {
+            "RTL-SDR (USB)": (True, False, False, False),
+            "rtl_tcp (network)": (False, True, True, False),
+            "IQ file": (False, False, False, True),
+            "Simulator": (False, False, False, False),
+        }.get(t, (False,) * 4)
+        for w, on in zip(self._src_rows, vis):
+            w.setEnabled(on)
+
+    # ================================================================ tuning
+    def tune(self, f, from_scanner=False):
+        f = float(max(24e6, min(f, 1_766e6)))
+        if not from_scanner and self.scanner.active:
+            self._scan_toggle(False)
+        self.vfo = f
+        if self.auto_mode.isChecked() and not from_scanner:
+            b = band_at(f)
+            if b is not None and b is not self._band:
+                self.bw[b.mode] = b.bw
+                self.step[b.mode] = int(b.step)
+                self.set_mode(b.mode)
+            self._band = b
+        self.engine.tune(f)
+        self._update_tuning_ui()
+
+    def _snap(self, f):
+        st = self.step[self.mode]
+        return round(f / st) * st if st >= 1000 else f
+
+    FINE_STEP = {"WFM": 1000, "NFM": 100, "AM": 100, "USB": 10, "LSB": 10, "CW": 10}
+
+    def _knob_channel(self, clicks):
+        st = self.step[self.mode]
+        base = self._snap(self.vfo) if st >= 1000 else self.vfo
+        # first click from an off-grid frequency lands on the nearest channel in that direction
+        if base != self.vfo and (base - self.vfo) * clicks > 0:
+            clicks -= 1 if clicks > 0 else -1
+        self.tune(base + clicks * st)
+
+    def _knob_fine(self, clicks):
+        self.tune(self.vfo + clicks * self.FINE_STEP.get(self.mode, 100))
+
+    def _update_knob_captions(self):
+        if hasattr(self, "knob_ch"):
+            self.knob_ch.set_caption(step_label(self.step[self.mode]))
+            self.knob_fine.set_caption(step_label(self.FINE_STEP.get(self.mode, 100)))
+
+    def _wheel_tune(self, d, mods):
+        mult = 10 if mods & int(Qt.KeyboardModifier.ShiftModifier.value) else 1
+        st = self.step[self.mode]
+        self.tune(self._snap(self.vfo) + d * st * mult)
+
+    def _goto(self):
+        try:
+            f = parse_freq(self.goto.text())
+        except ValueError as e:
+            self.statusBar().showMessage(str(e), 4000)
+            return
+        self.goto.clear()
+        self.tune(f)
+
+    def set_mode(self, m, user=False):
+        self.mode = m
+        self._apply_demod()
+        self._update_tuning_ui()
+
+    def _apply_demod(self):
+        self.engine.set_demod(mode=self.mode, bw=self.bw[self.mode])
+        lo, hi = MODE_DEFAULTS[self.mode]["limits"]
+        self.bw_spin.blockSignals(True)
+        self.bw_spin.setRange(lo / 1e3, hi / 1e3)
+        self.bw_spin.setValue(self.bw[self.mode] / 1e3)
+        self.bw_spin.blockSignals(False)
+        i = self.step_combo.findData(self.step[self.mode])
+        if i < 0:
+            self.step_combo.addItem(step_label(self.step[self.mode]), self.step[self.mode])
+            i = self.step_combo.count() - 1
+        self.step_combo.blockSignals(True)
+        self.step_combo.setCurrentIndex(i)
+        self._update_knob_captions()
+        self.step_combo.blockSignals(False)
+
+    def _bw_changed(self, v):
+        self.bw[self.mode] = v * 1e3
+        self.engine.set_demod(bw=v * 1e3)
+        self._update_tuning_ui()
+
+    def _step_changed(self):
+        self.step[self.mode] = int(self.step_combo.currentData())
+        self._update_knob_captions()
+
+    def _update_tuning_ui(self):
+        self.freq_disp.setValue(self.vfo)
+        for b in self.mode_group.buttons():
+            b.setChecked(b.text() == self.mode)
+        self.view.set_vfos([dict(id=vu.id, freq=vu.freq, mode=vu.mode, bw=vu.bw[vu.mode],
+                                 name=vu.name if len(self.vfo_list) > 1 else "", color=vu.color,
+                                 active=vu is self.av) for vu in self.vfo_list.values()])
+        self.rig.freq, self.rig.mode, self.rig.bw = self.vfo, self.mode, self.bw[self.mode]
+        if hasattr(self, "vfo_table"):
+            self._update_vfo_rows()
+
+    def _jump_bookmark(self, d):
+        bms = sorted(self.bookmarks, key=lambda b: b.freq)
+        if not bms:
+            return
+        if d > 0:
+            nxt = next((b for b in bms if b.freq > self.vfo + 1), bms[0])
+        else:
+            nxt = next((b for b in reversed(bms) if b.freq < self.vfo - 1), bms[-1])
+        self.tune_bookmark(nxt)
+
+    def tune_bookmark(self, b):
+        self.bw[b.mode] = b.bw
+        self.mode = b.mode
+        self._band = band_at(b.freq)
+        self._apply_demod()
+        self.tune(b.freq)
+        self.statusBar().showMessage(f"{b.name} — {fmt_freq(b.freq)} {b.mode}", 4000)
+
+    def _spectrum_menu(self, f, gpos):
+        m = QMenu(self)
+        m.addAction(f"Tune to {f/1e6:.4f} MHz", lambda: self.tune(self._snap(f)))
+        m.addAction("Bookmark this frequency…", lambda: self.bookmark_current(self._snap(f)))
+        m.addAction("Add a VFO here", lambda: self.add_vfo(self._snap(f)))
+        if len(self.vfo_list) > 1:
+            m.addAction(f"Remove {self.av.name}", self.remove_active_vfo)
+        m.addAction("Centre the display here", lambda: self.engine.set_center(f))
+        m.addSeparator()
+        m.addAction("Reset zoom", self.view.reset_zoom)
+        m.exec(gpos)
+
+    # ================================================================ frames
+    def _on_frame(self, fr):
+        self.view.update_frame(fr)
+        if not self.scanner.active and abs(fr["vfo"] - self.vfo) > 1 and self.engine.source is not None \
+                and not self.engine.source.tunable:
+            self.vfo = fr["vfo"]
+            self._update_tuning_ui()
+        self.meter.set(fr["level"], fr["snr"], self.sq_slider.value(), fr["vfo"])
+        if self.show_audio.isChecked():
+            self.audio_view.update_frame(fr.get("afft"))
+        self.history.add(time.time(), fr["vfo"], fr["level"], fr["snr"])
+        tone = fr.get("ctcss")
+        self.ctcss_lbl.setText(f"CTCSS {tone:.1f} Hz" if tone else ("no tone" if fr["mode"] == "NFM" else ""))
+        self.led_sq.set(fr["sq_open"] and (self.sq_slider.value() > 0 or fr["snr"] > 6))
+        self.led_st.set(fr["stereo"])
+        rds = fr.get("rds")
+        self.led_rds.set(bool(rds and rds.get("synced")))
+        self.view.set_rds(rds)
+        rec = fr["rec_audio"] is not None or fr["rec_iq"] is not None
+        self.led_rec.set(rec)
+        # SCAN light: steady while scanning, blinking while paused
+        self.led_scan.set(self.scanner.active and (not self.scanner.paused or int(time.monotonic() * 2) % 2 == 0))
+        if rec:
+            parts = []
+            if fr["rec_audio"] is not None:
+                parts.append(f"audio {fr['rec_audio']:.0f}s")
+            if fr["rec_iq"] is not None:
+                parts.append(f"IQ {fr['rec_iq']:.0f}s ≈ {fr['rec_iq']*fr['fs']*4/1e6:.0f} MB")
+            self.rec_info.setText("Recording: " + ", ".join(parts))
+        self.scanner.on_frame(fr)
+        if self.scanner.hit and self.hit_table.rowCount():
+            h = self.scanner.hit
+            self.hit_table.item(0, 4).setText(f"{h.peak_snr:.0f} dB")
+            self.hit_table.item(0, 5).setText(f"{h.duration:.0f}s")
+        now = time.monotonic()
+        if now - self._last_frame_t > 0.5:
+            self._last_frame_t = now
+            inb = {v["id"]: v["inband"] for v in fr.get("vfos", [])}
+            if inb != getattr(self, "_inband", None):
+                self._inband = inb
+                self._update_vfo_rows()
+            src = self.engine.source
+            self.stat_lbl.setText(
+                f"{src.name if src else ''} · {fr['fs']/1e6:.3f} Msps · centre {fr['center']/1e6:.4f} MHz · "
+                f"DSP {fr['load']*100:.0f}% · audio buffer {fr['latency']:.0f} ms"
+                + (f" · dropped {fr['dropped']}" if fr["dropped"] else "")
+                + ("" if self.engine.audio.available else " · ⚠ no audio output (Radio tab)"))
+
+    # ================================================================ bookmarks
+    def _refresh_bookmarks(self):
+        flt = self.bm_filter.text().lower().strip() if hasattr(self, "bm_filter") else ""
+        self.bm_tree.clear()
+        groups = {}
+        for b in sorted(self.bookmarks, key=lambda b: (b.group.lower(), b.freq)):
+            if flt and flt not in b.name.lower() and flt not in b.group.lower() and flt not in f"{b.freq/1e6:.4f}":
+                continue
+            g = groups.get(b.group)
+            if g is None:
+                g = QTreeWidgetItem([b.group])
+                g.setFirstColumnSpanned(False)
+                f = g.font(0)
+                f.setBold(True)
+                g.setFont(0, f)
+                self.bm_tree.addTopLevelItem(g)
+                groups[b.group] = g
+            it = QTreeWidgetItem([b.name, f"{b.freq/1e6:.4f}", b.mode, f"{b.bw/1e3:g}k"])
+            it.setData(0, Qt.ItemDataRole.UserRole, b)
+            if b.notes:
+                it.setToolTip(0, b.notes)
+            g.addChild(it)
+        self.bm_tree.expandAll()
+        for i in range(1, 4):
+            self.bm_tree.resizeColumnToContents(i)
+        if hasattr(self, "scan_groups"):
+            checked = {self.scan_groups.item(i).text() for i in range(self.scan_groups.count())
+                       if self.scan_groups.item(i).checkState() == Qt.CheckState.Checked}
+            self.scan_groups.clear()
+            for gname in sorted({b.group for b in self.bookmarks}):
+                it = QListWidgetItem(gname)
+                it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                it.setCheckState(Qt.CheckState.Checked if gname in checked else Qt.CheckState.Unchecked)
+                self.scan_groups.addItem(it)
+        self.view.set_bookmarks(self.bookmarks)
+
+    def _selected_bm(self):
+        it = self.bm_tree.currentItem()
+        return it.data(0, Qt.ItemDataRole.UserRole) if it else None
+
+    def _bm_activate(self, it, col):
+        b = it.data(0, Qt.ItemDataRole.UserRole)
+        if b:
+            self.tune_bookmark(b)
+
+    def _bm_menu(self, pos):
+        b = self._selected_bm()
+        if not b:
+            return
+        m = QMenu(self)
+        m.addAction("Tune", lambda: self.tune_bookmark(b))
+        m.addAction("Edit…", self._bm_edit)
+        m.addAction("Delete", self._bm_delete)
+        m.exec(self.bm_tree.viewport().mapToGlobal(pos))
+
+    def bookmark_current(self, f=None):
+        f = self.vfo if f is None or f is False else f
+        b = band_at(f)
+        bm = store.Bookmark(f"{f/1e6:.4f} MHz", f, self.mode, self.bw[self.mode], b.name if b else "General")
+        dlg = BookmarkDialog(self, bm, [x.group for x in self.bookmarks])
+        if dlg.exec():
+            try:
+                self.bookmarks.append(dlg.result_bookmark())
+            except ValueError as e:
+                QMessageBox.warning(self, "Bookmark", str(e))
+                return
+            self._refresh_bookmarks()
+            store.save_bookmarks(self.bookmarks)
+
+    def _bm_edit(self):
+        b = self._selected_bm()
+        if not b:
+            return
+        dlg = BookmarkDialog(self, b, [x.group for x in self.bookmarks])
+        if dlg.exec():
+            try:
+                nb = dlg.result_bookmark()
+            except ValueError as e:
+                QMessageBox.warning(self, "Bookmark", str(e))
+                return
+            self.bookmarks[self.bookmarks.index(b)] = nb
+            self._refresh_bookmarks()
+            store.save_bookmarks(self.bookmarks)
+
+    def _bm_delete(self):
+        b = self._selected_bm()
+        if b and QMessageBox.question(self, "Delete bookmark", f"Delete '{b.name}'?") == QMessageBox.StandardButton.Yes:
+            self.bookmarks.remove(b)
+            self._refresh_bookmarks()
+            store.save_bookmarks(self.bookmarks)
+
+    def _bm_import(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import bookmarks", "",
+            "All supported (*.json *.csv *.xml);;SDR# frequencies.xml (*.xml);;"
+            "Gqrx bookmarks.csv (*.csv);;SDR++ frequency_manager_config.json (*.json);;Skywave JSON (*.json)")
+        if not path:
+            return
+        try:
+            new = import_any(path, parse_freq)
+        except Exception as e:
+            QMessageBox.warning(self, "Import failed", str(e))
+            return
+        self.bookmarks.extend(new)
+        self._refresh_bookmarks()
+        store.save_bookmarks(self.bookmarks)
+        self.statusBar().showMessage(f"Imported {len(new)} bookmarks from {os.path.basename(path)}", 5000)
+
+    def _bm_export(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Export bookmarks", "skywave_bookmarks.json", "JSON (*.json)")
+        if path:
+            store.save_bookmarks(self.bookmarks, path)
+
+    # ================================================================ scanner
+    def _scan_preset(self, i):
+        p = self.scan_preset.itemData(i)
+        if not p:
+            return
+        _, a, b, st, mode, bw = p
+        self.scan_start.setValue(a / 1e6)
+        self.scan_stop.setValue(b / 1e6)
+        self.scan_step.setValue(st / 1e3)
+        self.scan_mode.setCurrentText(mode)
+        self.scan_bw.setValue(bw / 1e3)
+        self.scan_range_rb.setChecked(True)
+
+    def _scan_channels(self):
+        if self.scan_range_rb.isChecked():
+            a, b = sorted((self.scan_start.value() * 1e6, self.scan_stop.value() * 1e6))
+            chans = Scanner.range_channels(a, b, self.scan_step.value() * 1e3, self.scan_mode.currentText(),
+                                           self.scan_bw.value() * 1e3)
+            for c in chans:
+                c.label = self._label_for(c.freq)
+            return chans
+        groups = {self.scan_groups.item(i).text() for i in range(self.scan_groups.count())
+                  if self.scan_groups.item(i).checkState() == Qt.CheckState.Checked}
+        return [Channel(b.freq, b.mode, b.bw, b.name) for b in self.bookmarks if b.group in groups]
+
+    def _label_for(self, f):
+        near = [b for b in self.bookmarks if abs(b.freq - f) < 3e3]
+        if near:
+            return near[0].name
+        b = band_at(f)
+        return b.name if b else ""
+
+    def _scan_toggle(self, on=None):
+        if on is None:
+            on = not self.scanner.active
+        if not on:
+            if self.scanner.active:
+                self.scanner.stop()
+            self._update_scan_btn()
+            return
+        if not self.engine.running:
+            self.start_radio()
+            if not self.engine.running:
+                self.scan_btn.setChecked(False)
+                return
+        if self.engine.source and self.engine.source is not None \
+                and not self.engine.source.tunable:
+            QMessageBox.information(self, "Scanner", "The scanner needs a tunable source (not an IQ file).")
+            self.scan_btn.setChecked(False)
+            return
+        chans = self._scan_channels()
+        if not chans:
+            QMessageBox.information(self, "Scanner", "Nothing to scan — pick a range or tick some bookmark groups.")
+            self.scan_btn.setChecked(False)
+            return
+        if len(chans) > 20000:
+            QMessageBox.information(self, "Scanner", "That's over 20,000 channels — use a bigger step.")
+            self.scan_btn.setChecked(False)
+            return
+        self.scanner.threshold = self.scan_thr.value()
+        self.scanner.passband_ratio = self.scan_ratio.value() / 100
+        self.scanner.dwell = self.scan_dwell.value() / 1000
+        self.scanner.hang = self.scan_hang.value()
+        self.scanner.start(chans, self.engine.fs)
+        self._update_scan_btn()
+
+    def _scan_button(self):
+        """F5 / Scan button: start → pause → resume → pause …  (Stop or Shift+F5 ends the scan)."""
+        if not self.scanner.active:
+            self._scan_toggle(True)
+        else:
+            self.scanner.toggle_hold()
+            self._update_scan_btn()
+
+    def _scan_skip(self):
+        if self.scanner.active:
+            self.scanner.skip()
+            self._update_scan_btn()
+
+    def _update_scan_btn(self):
+        active, paused = self.scanner.active, self.scanner.paused
+        self.scan_btn.setChecked(active)
+        self.scan_btn.setText("▶ Resume  (F5)" if paused else "⏸ Pause  (F5)" if active else "▶ Scan  (F5)")
+        self.scan_stop_btn.setEnabled(active)
+
+    def _scan_tune(self, f, mode, bw, center):
+        self.vfo = f
+        self.mode = mode
+        self.bw[mode] = bw
+        self._apply_demod()
+        self.engine.tune(f, center=center)
+        self._update_tuning_ui()
+
+    def _hit_start(self, h):
+        self.hits.insert(0, h)
+        self.hit_table.insertRow(0)
+        vals = [time.strftime("%H:%M:%S", time.localtime(h.start)), f"{h.freq/1e6:.4f}", h.label, h.mode,
+                f"{h.peak_snr:.0f} dB", "0s"]
+        for c, v in enumerate(vals):
+            self.hit_table.setItem(0, c, QTableWidgetItem(v))
+        if self.hit_table.rowCount() > 2000:
+            self.hit_table.removeRow(self.hit_table.rowCount() - 1)
+        if self.scan_autorec.isChecked() and not self._manual_rec:
+            os.makedirs(self.rec_dir.text(), exist_ok=True)
+            h.recording = audio_filename(self.rec_dir.text(), h.freq, h.mode, tag="SCAN")
+            self.engine.start_audio_rec(h.recording)
+
+    def _hit_end(self, h):
+        try:
+            row = self.hits.index(h)
+            self.hit_table.item(row, 5).setText(f"{h.duration:.0f}s")
+            self.hit_table.item(row, 4).setText(f"{h.peak_snr:.0f} dB")
+        except (ValueError, AttributeError):
+            pass
+        if h.recording and not self._manual_rec:
+            self.engine.stop_audio_rec(self.recFinished.emit)
+        try:
+            os.makedirs(store.HOME, exist_ok=True)
+            new = not os.path.exists(ACTIVITY_LOG)
+            with open(ACTIVITY_LOG, "a", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                if new:
+                    w.writerow(["start", "freq_mhz", "label", "mode", "peak_snr_db", "duration_s", "recording"])
+                w.writerow([time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(h.start)), f"{h.freq/1e6:.5f}",
+                            h.label, h.mode, f"{h.peak_snr:.1f}", f"{h.duration:.1f}", h.recording or ""])
+        except OSError:
+            pass
+
+    def _hit_activate(self, row, col):
+        h = self.hits[row]
+        self._scan_toggle(False)
+        self.mode = h.mode
+        self._apply_demod()
+        self.tune(h.freq)
+
+    def _lockout(self):
+        f = self.scanner.lockout_current()
+        self._update_scan_btn()                 # locking out also resumes a paused scan
+        if f:
+            self.unlock_btn.setText(f"Clear lockouts ({len(self.scanner.lockouts)})")
+            self.statusBar().showMessage(f"Locked out {f/1e6:.4f} MHz", 3000)
+
+    def _clear_lockouts(self):
+        self.scanner.lockouts.clear()
+        self.unlock_btn.setText("Clear lockouts")
+
+    def _export_hits(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Export activity", "skywave_activity.csv", "CSV (*.csv)")
+        if not path:
+            return
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["start", "freq_mhz", "label", "mode", "peak_snr_db", "duration_s", "recording"])
+            for h in reversed(self.hits):
+                w.writerow([time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(h.start)), f"{h.freq/1e6:.5f}",
+                            h.label, h.mode, f"{h.peak_snr:.1f}", f"{h.duration:.1f}", h.recording or ""])
+
+    # ================================================================ per-VFO DSP
+    def _vfo_dsp(self, **kw):
+        if getattr(self, "_syncing", False):
+            return
+        vu = self.av
+        if "agc" in kw:
+            vu.agc = kw["agc"]
+            self.engine.set_rx_opts(vu.id, agc=vu.agc)
+        if "nr" in kw:
+            vu.nr = kw["nr"]
+            self.engine.set_rx_opts(vu.id, nr=vu.nr)
+        if "anf" in kw:
+            vu.anf = kw["anf"]
+            self.engine.set_rx_opts(vu.id, anf=vu.anf)
+        if "tone" in kw:
+            vu.tone = kw["tone"]
+            self.engine.set_rx_opts(vu.id, tone_sql=vu.tone)
+        if "decoder" in kw:
+            vu.decoder = kw["decoder"]
+            self.engine.set_decoder(vu.id, vu.decoder)
+
+    def _apply_vfo_dsp(self, vu):
+        self.engine.set_rx_opts(vu.id, agc=vu.agc, nr=vu.nr, anf=vu.anf, tone_sql=vu.tone)
+        self.engine.set_decoder(vu.id, vu.decoder)
+
+    def _sync_dsp_controls(self):
+        vu = self.av
+        self._syncing = True
+        try:
+            self.agc_combo.setCurrentText(vu.agc)
+            self.nr_combo.setCurrentText(vu.nr)
+            self.anf_cb.setChecked(vu.anf)
+            i = self.tone_combo.findData(vu.tone) if vu.tone else 0
+            self.tone_combo.setCurrentIndex(max(i, 0))
+            self.dec_combo.setCurrentText(vu.decoder)
+        finally:
+            self._syncing = False
+
+    # ================================================================ decoders
+    def _on_packet(self, vid, pkt):
+        self.packets.insert(0, pkt)
+        t = self.pkt_table
+        t.insertRow(0)
+        vals = [time.strftime("%H:%M:%S", time.localtime(pkt["time"])), pkt["src"],
+                pkt["dest"] + "".join("," + p for p in pkt["path"]), pkt.get("type", ""),
+                "" if pkt.get("lat") is None else f"{pkt['lat']:.4f}",
+                "" if pkt.get("lon") is None else f"{pkt['lon']:.4f}", pkt.get("comment") or pkt["info"]]
+        for c, val in enumerate(vals):
+            it = QTableWidgetItem(val)
+            it.setToolTip(pkt["tnc2"])
+            t.setItem(0, c, it)
+        if t.rowCount() > 5000:
+            t.removeRow(t.rowCount() - 1)
+            self.packets.pop()
+        self.pkt_count.setText(f"{len(self.packets)} packets")
+        vu = self.vfo_list.get(vid)
+        self.aprs.update(pkt)
+        if not self._map_soon.isActive():
+            self._map_soon.start()
+        desc = pkt.get("symbol_name") or pkt.get("type", "")
+        if pkt.get("lat") is not None:
+            desc += f" at {pkt['lat']:.4f}, {pkt['lon']:.4f}"
+        desc += (" — " + pkt["comment"][:50]) if pkt.get("comment") else ""
+        self.statusBar().showMessage(f"APRS {pkt.get('name') or pkt['src']}: {desc}" + (f"  ({vu.name})" if vu else ""), 5000)
+        try:
+            log_path = os.path.join(store.HOME, "packets.log")
+            if os.path.exists(log_path) and os.path.getsize(log_path) > 5_000_000:
+                os.replace(log_path, log_path + ".1")   # keep one old 5 MB file
+            with open(log_path, "a", encoding="utf-8") as fh:
+                fh.write(time.strftime("%Y-%m-%d %H:%M:%S ") + pkt["tnc2"] + "\n")
+        except OSError:
+            pass
+
+    def _pkt_show_on_map(self, row, col):
+        p = self.packets[row]
+        if not self.show_station(p.get("name") or p["src"]):
+            self.statusBar().showMessage(f"{p['src']} hasn't sent a position yet", 4000)
+
+    def _export_packets(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Export packets", "skywave_packets.csv", "CSV (*.csv)")
+        if not path:
+            return
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["time", "freq_mhz", "from", "to", "path", "type", "lat", "lon", "info"])
+            for p in reversed(self.packets):
+                w.writerow([time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(p["time"])), f"{p.get('freq', 0)/1e6:.4f}",
+                            p["src"], p["dest"], ",".join(p["path"]), p.get("type", ""), p.get("lat") or "",
+                            p.get("lon") or "", p["info"]])
+
+    # ================================================================ panels / meter
+    def _bottom_panels(self, *_):
+        a, h = self.show_audio.isChecked(), self.show_hist.isChecked()
+        self.audio_view.setVisible(a)
+        self.history.setVisible(h)
+        self.bottom.setVisible(a or h)
+
+    def _history_log(self, on):
+        if on:
+            path, _ = QFileDialog.getSaveFileName(self, "Log signal history to", os.path.join(
+                self.rec_dir.text(), f"signal_history_{time.strftime('%Y%m%d_%H%M%S')}.csv"), "CSV (*.csv)")
+            if not path:
+                self.history.log_btn.setChecked(False)
+                return
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            self.history.start_log(path)
+            self.statusBar().showMessage(f"Logging signal history to {path}", 5000)
+        else:
+            self.history.stop_log()
+
+    def _history_export(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Export signal history", "signal_history.csv", "CSV (*.csv)")
+        if path:
+            self.history.export(path)
+
+    def _calibrate_meter(self):
+        from PyQt6.QtWidgets import QInputDialog
+        cur = self.meter.level
+        val, ok = QInputDialog.getDouble(
+            self, "Calibrate S-meter",
+            f"The tuned signal currently reads {cur:.1f} dBFS.\n"
+            "Enter its true level in dBm (e.g. from a signal generator).\n"
+            "Use manual RF gain for best accuracy; the calibration then follows gain changes.",
+            self.meter.dbm(), -160, 20, 1)
+        if ok:
+            self.meter.cal_k = val - cur + self.meter.rf_gain
+            self.meter_mode.setCurrentIndex(1)
+
+    def _about(self):
+        QMessageBox.about(self, "About Skywave SDR",
+                          f"<b>Skywave SDR {__version__}</b><br>RTL-SDR receiver for Windows and Linux.<br><br>"
+                          f"Settings &amp; logs: {store.HOME}<br>Python {sys.version.split()[0]}")
+
+    # ================================================================ streaming / time-shift
+    def _fill_audio_devices(self, keep=None):
+        self.audio_dev.blockSignals(True)
+        self.audio_dev.clear()
+        self.audio_dev.addItem("System default", None)
+        for label, idx in list_output_devices():
+            self.audio_dev.addItem(label, label)
+        if keep:
+            i = self.audio_dev.findData(keep)
+            self.audio_dev.setCurrentIndex(i if i >= 0 else 0)
+        self.audio_dev.blockSignals(False)
+
+    def _device_index(self, label):
+        for lbl, idx in list_output_devices():
+            if lbl == label:
+                return idx
+        return None
+
+    def _audio_dev_changed(self, *_):
+        label = self.audio_dev.currentData()
+        ok = self.engine.audio.open(self._device_index(label) if label else None)
+        self._audio_tick()
+        if not ok:
+            self.statusBar().showMessage("Couldn't open that audio device — see Radio tab", 6000)
+
+    def _audio_refresh(self):
+        label = self.audio_dev.currentData()
+        self._fill_audio_devices(keep=label)
+        self._audio_dev_changed()
+
+    def _audio_tick(self):
+        a = self.engine.audio
+        a.check()
+        self.audio_status.setText(a.status_text())
+
+    def _udp_toggle(self, on):
+        if on:
+            self.engine.set_udp(self.udp_host.text().strip() or "127.0.0.1", self.udp_port.value(),
+                                self.udp_stereo.isChecked())
+            self.udp_btn.setText(f"Streaming to {self.udp_host.text()}:{self.udp_port.value()}")
+        else:
+            self.engine.set_udp(None)
+            self.udp_btn.setText("Start streaming")
+
+    def save_timeshift(self, seconds):
+        ts = self.engine.timeshift
+        if ts.seconds <= 0 or ts.filled == 0:
+            self.statusBar().showMessage("Time-shift buffer is empty (or turned off in the Record tab)", 4000)
+            return
+        os.makedirs(self.rec_dir.text(), exist_ok=True)
+        path = audio_filename(self.rec_dir.text(), self.vfo, self.mode, tag="REPLAY")
+        res = self.engine.save_timeshift(path, seconds)
+        self._add_recording(res)
+        self.statusBar().showMessage(f"Saved last {res[1]:.0f} s → {os.path.basename(path)}", 5000)
+
+    # ================================================================ scheduler
+    def _sched_refresh(self):
+        t = self.sched_table
+        now = dt.datetime.now()
+        t.setRowCount(len(self.schedule))
+        nxt = []
+        for r, e in enumerate(self.schedule):
+            n = e.next_run(now)
+            if n:
+                nxt.append((n, e))
+            vals = [e.name + ("" if e.enabled else " (off)"), n.strftime("%a %m-%d %H:%M") if n else "—",
+                    f"{e.minutes:g}", f"{e.freq/1e6:.4f}", e.repeat]
+            for c, val in enumerate(vals):
+                t.setItem(r, c, QTableWidgetItem(val))
+        if self._sched_run:
+            e, end = self._sched_run
+            self.sched_status.setText(f"● Recording “{e.name}” until {end:%H:%M:%S}")
+        elif nxt:
+            n, e = min(nxt, key=lambda x: x[0])
+            self.sched_status.setText(f"Next: “{e.name}” {n:%a %H:%M} on {e.freq/1e6:.4f} MHz. "
+                                      "Leave Skywave running (and the PC awake).")
+        else:
+            self.sched_status.setText("No scheduled recordings")
+
+    def _sched_add(self):
+        start = (dt.datetime.now() + dt.timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M")
+        e = ScheduleEntry(f"{self.vfo/1e6:.4f} MHz", start, 15, self.vfo, self.mode, self.bw[self.mode])
+        dlg = ScheduleDialog(self, e)
+        if dlg.exec():
+            try:
+                self.schedule.append(dlg.entry())
+            except ValueError as ex:
+                QMessageBox.warning(self, "Scheduler", str(ex))
+            self._sched_refresh()
+
+    def _sched_edit(self):
+        r = self.sched_table.currentRow()
+        if r < 0:
+            return
+        dlg = ScheduleDialog(self, self.schedule[r])
+        if dlg.exec():
+            try:
+                ne = dlg.entry()
+            except ValueError as ex:
+                QMessageBox.warning(self, "Scheduler", str(ex))
+                return
+            ne.last_run = self.schedule[r].last_run
+            self.schedule[r] = ne
+            self._sched_refresh()
+
+    def _sched_delete(self):
+        r = self.sched_table.currentRow()
+        if r >= 0:
+            del self.schedule[r]
+            self._sched_refresh()
+
+    def _sched_tick(self):
+        now = dt.datetime.now()
+        if self._sched_run:
+            e, end = self._sched_run
+            if now >= end:
+                log.info("schedule: finished %s", e.name)
+                if e.audio:
+                    self.rec_audio_btn.setChecked(False)
+                    self._rec_audio(False)
+                if e.iq:
+                    self.rec_iq_btn.setChecked(False)
+                    self._rec_iq(False)
+                self._sched_run = None
+                self._sched_refresh()
+            return
+        for e in self.schedule:
+            if e.due(now):
+                occ = e.occurrence(now)
+                e.last_run = occ.strftime("%Y-%m-%d %H:%M")
+                log.info("schedule: starting %s", e.name)
+                if not self.engine.running:
+                    self.start_radio()
+                    if not self.engine.running:
+                        log.error("schedule: radio would not start")
+                        return
+                if self.scanner.active:
+                    self._scan_toggle(False)
+                self.tune_bookmark(store.Bookmark(e.name, e.freq, e.mode, e.bw))
+                if e.audio and not self.rec_audio_btn.isChecked():
+                    self.rec_audio_btn.setChecked(True)
+                    self._rec_audio(True)
+                if e.iq and not self.rec_iq_btn.isChecked():
+                    self.rec_iq_btn.setChecked(True)
+                    self._rec_iq(True)
+                self._sched_run = (e, occ + dt.timedelta(minutes=e.minutes))
+                self._sched_refresh()
+                store.save_settings(self._collect_settings())
+                break
+        if now.second == 0:
+            self._sched_refresh()
+
+    # ================================================================ recording
+    def _choose_rec_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "Recordings folder", self.rec_dir.text())
+        if d:
+            self.rec_dir.setText(d)
+
+    def _rec_audio(self, on):
+        if on:
+            if not self.engine.running:
+                self.rec_audio_btn.setChecked(False)
+                return
+            os.makedirs(self.rec_dir.text(), exist_ok=True)
+            self._manual_rec = True
+            self.engine.start_audio_rec(audio_filename(self.rec_dir.text(), self.vfo, self.mode))
+        else:
+            self._manual_rec = False
+            self.engine.stop_audio_rec(self.recFinished.emit)
+            self.rec_info.setText("")
+
+    def _rec_iq(self, on):
+        if on:
+            if not self.engine.running:
+                self.rec_iq_btn.setChecked(False)
+                return
+            os.makedirs(self.rec_dir.text(), exist_ok=True)
+            self.engine.start_iq_rec(iq_filename(self.rec_dir.text(), self.engine.center, self.engine.fs))
+        else:
+            self.engine.stop_iq_rec(self.recFinished.emit)
+            self.rec_info.setText("")
+
+    def _add_recording(self, res):
+        path, secs = res
+        it = QListWidgetItem(f"{os.path.basename(path)}  ({secs:.0f}s)")
+        it.setData(Qt.ItemDataRole.UserRole, path)
+        self.rec_list.insertItem(0, it)
+
+    def _open_recording(self, it):
+        QDesktopServices.openUrl(QUrl.fromLocalFile(it.data(Qt.ItemDataRole.UserRole)))
+
+    def _play_selected_iq(self):
+        it = self.rec_list.currentItem()
+        path = it.data(Qt.ItemDataRole.UserRole) if it else None
+        if not path or not os.path.basename(path).startswith("IQ_"):
+            path, _ = QFileDialog.getOpenFileName(self, "Open IQ recording", self.rec_dir.text(), "WAV (*.wav)")
+            if not path:
+                return
+        self.iq_path.setText(path)
+        self.src_combo.setCurrentText("IQ file")
+        self.restart_radio()
+
+    def _choose_iq(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Open IQ recording", self.rec_dir.text(), "WAV (*.wav)")
+        if path:
+            self.iq_path.setText(path)
+
+
+class ScheduleDialog(QDialog):
+    def __init__(self, parent, e: ScheduleEntry):
+        super().__init__(parent)
+        self.setWindowTitle("Scheduled recording")
+        f = QFormLayout(self)
+        from PyQt6.QtWidgets import QDateTimeEdit
+        from PyQt6.QtCore import QDateTime
+        self.name = QLineEdit(e.name)
+        self.start = QDateTimeEdit(QDateTime.fromString(e.start, "yyyy-MM-dd HH:mm"))
+        self.start.setDisplayFormat("yyyy-MM-dd HH:mm")
+        self.start.setCalendarPopup(True)
+        self.minutes = QDoubleSpinBox(decimals=1, minimum=0.5, maximum=24 * 60, suffix=" min", value=e.minutes)
+        self.freq = QLineEdit(f"{e.freq/1e6:.6f}")
+        self.mode = QComboBox()
+        self.mode.addItems(MODES)
+        self.mode.setCurrentText(e.mode)
+        self.bw = QDoubleSpinBox(decimals=2, minimum=0.1, maximum=250, suffix=" kHz", value=e.bw / 1e3)
+        self.audio = QCheckBox("Record audio")
+        self.audio.setChecked(e.audio)
+        self.iq = QCheckBox("Record raw IQ")
+        self.iq.setChecked(e.iq)
+        self.repeat = QComboBox()
+        self.repeat.addItems(REPEATS)
+        self.repeat.setCurrentText(e.repeat)
+        self.enabled = QCheckBox("Enabled")
+        self.enabled.setChecked(e.enabled)
+        for lbl, w in (("Name", self.name), ("Start", self.start), ("Duration", self.minutes),
+                       ("Frequency (MHz)", self.freq), ("Mode", self.mode), ("Bandwidth", self.bw),
+                       ("Repeat", self.repeat)):
+            f.addRow(lbl, w)
+        f.addRow(self.audio)
+        f.addRow(self.iq)
+        f.addRow(self.enabled)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        f.addRow(bb)
+
+    def entry(self):
+        return ScheduleEntry(self.name.text().strip() or "Recording", self.start.dateTime().toString("yyyy-MM-dd HH:mm"),
+                             self.minutes.value(), parse_freq(self.freq.text()), self.mode.currentText(),
+                             self.bw.value() * 1e3, self.audio.isChecked(), self.iq.isChecked(),
+                             self.repeat.currentText(), self.enabled.isChecked())
+
+
+STYLE = """
+QWidget { background: #0f151b; color: #d5e1ea; font-size: 10pt; }
+QLabel#dim { color: #7f93a3; }
+QGroupBox { border: 1px solid #22303c; border-radius: 6px; margin-top: 10px; padding-top: 6px; }
+QGroupBox::title { subcontrol-origin: margin; left: 8px; color: #8fb3c9; }
+QPushButton { background: #18222b; border: 1px solid #2a3a46; border-radius: 5px; padding: 5px 9px; }
+QPushButton:hover { border-color: #3f5a6c; }
+QPushButton:checked { background: #1d4a3a; border-color: #2f8f6a; color: #eafff5; }
+QPushButton#mode { padding: 5px 1px; }
+QPushButton#mode:checked { background: #11425e; border-color: #3b9bd1; }
+QPushButton#rec:checked { background: #5a1c1c; border-color: #d04545; }
+QPushButton#power { font-weight: bold; }
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox { background: #0b1015; border: 1px solid #2a3a46;
+    border-radius: 4px; padding: 3px 6px; selection-background-color: #2b5d7a; min-height: 20px; }
+QSpinBox, QDoubleSpinBox { padding-right: 22px; }
+QSpinBox::up-button, QDoubleSpinBox::up-button { subcontrol-origin: border; subcontrol-position: top right;
+    width: 18px; border-left: 1px solid #2a3a46; border-top-right-radius: 4px; background: #141d24; }
+QSpinBox::down-button, QDoubleSpinBox::down-button { subcontrol-origin: border; subcontrol-position: bottom right;
+    width: 18px; border-left: 1px solid #2a3a46; border-bottom-right-radius: 4px; background: #141d24; }
+QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
+QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover { background: #1d2a34; }
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow { image: url(@RES@/arrow-up.png); width: 10px; height: 10px; }
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow { image: url(@RES@/arrow-down.png); width: 10px; height: 10px; }
+QSpinBox::up-arrow:disabled, QDoubleSpinBox::up-arrow:disabled { image: url(@RES@/arrow-up-disabled.png); }
+QSpinBox::down-arrow:disabled, QDoubleSpinBox::down-arrow:disabled { image: url(@RES@/arrow-down-disabled.png); }
+QComboBox::drop-down { width: 20px; border-left: 1px solid #2a3a46; }
+QComboBox::down-arrow { image: url(@RES@/arrow-down.png); width: 10px; height: 10px; }
+QTreeWidget, QTableWidget, QListWidget { background: #0b1015; border: 1px solid #22303c;
+    alternate-background-color: #10181f; gridline-color: #1b252e; }
+QHeaderView::section { background: #141d24; color: #8fb3c9; border: none; padding: 4px; }
+QTabWidget::pane { border: 1px solid #22303c; border-radius: 4px; }
+QTabBar::tab { background: #141d24; padding: 6px 9px; border-top-left-radius: 5px; border-top-right-radius: 5px; }
+QTabBar::tab:selected { background: #1d2a34; color: #ffffff; }
+QSlider::groove:horizontal { height: 4px; background: #22303c; border-radius: 2px; }
+QSlider::handle:horizontal { background: #5cb8e6; width: 12px; margin: -5px 0; border-radius: 6px; }
+QStatusBar { color: #7f93a3; }
+QCheckBox::indicator, QRadioButton::indicator { width: 13px; height: 13px; border: 1px solid #4a6273;
+    background: #0b1015; }
+QCheckBox::indicator { border-radius: 3px; }
+QRadioButton::indicator { border-radius: 7px; }
+QCheckBox::indicator:checked, QRadioButton::indicator:checked { background: #3b9bd1; border-color: #6cc0ee; }
+QScrollBar:vertical, QScrollBar:horizontal { background: #0b1015; width: 10px; height: 10px; }
+QScrollBar::handle { background: #2a3a46; border-radius: 4px; min-height: 20px; min-width: 20px; }
+QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
+QSplitter::handle { background: #141d24; }
+QMenu { background: #141d24; border: 1px solid #2a3a46; }
+QMenu::item:selected { background: #22445a; }
+"""
+
+
+def style():
+    return STYLE.replace("@RES@", RESOURCES.replace("\\", "/"))
+
+
+def check_driver():
+    """`skywave --check-driver`: report which RTL-SDR driver library loads. Exit 0 = usable."""
+    try:
+        import ctypes
+        import rtlsdr
+        lib = rtlsdr.librtlsdr                  # pyrtlsdr exposes the loaded CDLL here
+        if not isinstance(lib, ctypes.CDLL):
+            lib = lib.librtlsdr
+        ok = hasattr(lib, "rtlsdr_set_dithering")
+        n = lib.rtlsdr_get_device_count()
+        print(f"RTL-SDR driver: {lib._name}")
+        print(f"rtlsdr_set_dithering: {'present' if ok else 'MISSING (Start will fail)'}")
+        print(f"dongles found: {n}")
+        return 0 if ok else 1
+    except Exception as e:
+        print(f"RTL-SDR driver could not be loaded: {e}")
+        return 1
+
+
+def main():
+    if "--check-driver" in sys.argv:
+        sys.exit(check_driver())
+    logsetup.setup()
+    app = QApplication(sys.argv)
+    app.setApplicationName("Skywave SDR")
+    app.setApplicationVersion(__version__)
+    app.setDesktopFileName("skywave")
+    app.setWindowIcon(QIcon(os.path.join(RESOURCES, "skywave.png")))
+    app.setStyle("Fusion")
+    app.setStyleSheet(style())
+    if "--selftest" in sys.argv:
+        sys.exit(_selftest(app))
+    w = MainWindow()
+    w.show()
+    sys.exit(app.exec())
+
+
+def _selftest(app):
+    """Headless smoke test used by CI and installers: run the simulator for a few seconds and
+    check that frames, audio DSP, RDS and the APRS decoder all work. Exit code 0 = pass."""
+    w = MainWindow()
+    w.no_save = True  # never overwrite the user's settings from a self-test
+    res = {"frames": 0}
+    w.engine.frame.connect(lambda fr: res.__setitem__("frames", res["frames"] + 1))
+    w.src_combo.setCurrentText("Simulator")
+    w.tune(99.1e6)
+    w.restart_radio()
+
+    def step2():
+        res["rds"] = (w.view.rds_text.toPlainText() or "").split("\n")[0]
+        w.tune(144.39e6)
+        w.dec_combo.setCurrentText("APRS / AX.25 (1200 baud)")
+
+    def finish():
+        res["packets"] = len(w.packets)
+        res["map_stations"] = len(w.map.stations)
+        ok = (res["frames"] > 50 and "SKYWAVE" in res.get("rds", "") and res["packets"] >= 1
+              and res["map_stations"] >= 1)
+        print(f"SELFTEST {'PASS' if ok else 'FAIL'}: {res}", flush=True)
+        w.close()
+        app.exit(0 if ok else 1)
+
+    QTimer.singleShot(5000, step2)
+    QTimer.singleShot(14000, finish)
+    return app.exec()
+
+
+if __name__ == "__main__":
+    main()
