@@ -6,6 +6,6 @@ Comment=RTL-SDR receiver with multi-VFO, scanner, RDS and APRS
 Exec=skywave %F
 Icon=skywave
 Terminal=false
-Categories=HamRadio;Network;AudioVideo;Audio;
+Categories=AudioVideo;Audio;HamRadio;
 Keywords=SDR;RTL-SDR;radio;scanner;receiver;
 StartupWMClass=skywave

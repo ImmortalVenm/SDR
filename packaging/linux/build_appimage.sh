@@ -7,9 +7,12 @@ APPDIR=dist/AppDir
 rm -rf "$APPDIR"
 mkdir -p "$APPDIR/usr/lib/skywave"
 cp -a dist/skywave/. "$APPDIR/usr/lib/skywave/"
-cp packaging/linux/skywave.desktop "$APPDIR/"
+ID=io.github.immortalvenm.skywave
+cp packaging/linux/$ID.desktop "$APPDIR/"
+mkdir -p "$APPDIR/usr/share/applications"
+cp packaging/linux/$ID.desktop "$APPDIR/usr/share/applications/"
 mkdir -p "$APPDIR/usr/share/metainfo"
-cp packaging/linux/skywave.appdata.xml "$APPDIR/usr/share/metainfo/skywave.appdata.xml"
+cp packaging/linux/$ID.appdata.xml "$APPDIR/usr/share/metainfo/"
 cp skywave/resources/skywave-256.png "$APPDIR/skywave.png"
 cat > "$APPDIR/AppRun" <<'RUN'
 #!/bin/sh
@@ -25,5 +28,10 @@ if [ -z "$TOOL" ]; then
     chmod +x "$TOOL"
   fi
 fi
-ARCH=x86_64 "$TOOL" --appimage-extract-and-run "$APPDIR" "dist/SkywaveSDR-${VERSION}-x86_64.AppImage"
+# AppStream metadata is validated strictly but offline beforehand (CI step / below), so the
+# build never fails just because a web page in the metadata is slow or unreachable
+if command -v appstreamcli >/dev/null 2>&1; then
+  appstreamcli validate-tree --no-net "$APPDIR"
+fi
+ARCH=x86_64 "$TOOL" --appimage-extract-and-run --no-appstream "$APPDIR" "dist/SkywaveSDR-${VERSION}-x86_64.AppImage"
 echo "Built dist/SkywaveSDR-${VERSION}-x86_64.AppImage"

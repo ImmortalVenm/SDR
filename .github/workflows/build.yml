@@ -63,7 +63,7 @@ jobs:
       - name: System libraries
         run: sudo apt-get update && sudo apt-get install -y libportaudio2 libxcb-cursor0 libegl1 libxkbcommon-x11-0 librtlsdr0 libfuse2 appstream
       - name: Validate AppStream metadata
-        run: appstreamcli validate --no-net --explain packaging/linux/skywave.appdata.xml
+        run: appstreamcli validate --no-net --explain packaging/linux/io.github.immortalvenm.skywave.appdata.xml
       - run: pip install -r requirements.txt pyinstaller
       - run: pyinstaller --noconfirm packaging/skywave.spec
       - name: Frozen self-test

@@ -14,9 +14,10 @@ mkdir -p "$PKG/DEBIAN" "$PKG/opt/skywave-sdr" "$PKG/usr/bin" "$PKG/usr/share/app
          "$PKG/usr/lib/udev/rules.d" "$PKG/etc/modprobe.d" "$PKG/usr/share/doc/skywave-sdr"
 cp -a dist/skywave/. "$PKG/opt/skywave-sdr/"
 ln -s /opt/skywave-sdr/skywave "$PKG/usr/bin/skywave"
-cp packaging/linux/skywave.desktop "$PKG/usr/share/applications/"
+ID=io.github.immortalvenm.skywave
+cp packaging/linux/$ID.desktop "$PKG/usr/share/applications/"
 mkdir -p "$PKG/usr/share/metainfo"
-cp packaging/linux/skywave.appdata.xml "$PKG/usr/share/metainfo/skywave.appdata.xml"
+cp packaging/linux/$ID.appdata.xml "$PKG/usr/share/metainfo/"
 cp skywave/resources/skywave-256.png "$PKG/usr/share/icons/hicolor/256x256/apps/skywave.png"
 cp skywave/resources/skywave.png "$PKG/usr/share/icons/hicolor/512x512/apps/skywave.png"
 cp packaging/linux/60-skywave-rtl-sdr.rules "$PKG/usr/lib/udev/rules.d/"

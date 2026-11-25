@@ -2920,7 +2920,7 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("Skywave SDR")
     app.setApplicationVersion(__version__)
-    app.setDesktopFileName("skywave")
+    app.setDesktopFileName("io.github.immortalvenm.skywave")   # matches the Linux .desktop file
     app.setWindowIcon(QIcon(os.path.join(RESOURCES, "skywave.png")))
     app.setStyle("Fusion")
     app.setStyleSheet(style())
