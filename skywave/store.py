@@ -42,6 +42,8 @@ class Bookmark:
     bw: float
     group: str = "General"
     notes: str = ""
+    squelch: int | None = None     # dB; None = leave the squelch as it is
+    tone: float | None = None      # CTCSS Hz; 0.0 = tone squelch off; None = leave as it is
 
 
 def _bm(group, mode, bw, items):
@@ -98,7 +100,8 @@ def load_bookmarks(path=BOOKMARKS_PATH):
     for d in data:
         try:
             out.append(Bookmark(**{k: d[k] for k in ("name", "freq", "mode", "bw") },
-                                group=d.get("group", "General"), notes=d.get("notes", "")))
+                                group=d.get("group", "General"), notes=d.get("notes", ""),
+                                squelch=d.get("squelch"), tone=d.get("tone")))
         except Exception:
             continue
     return out

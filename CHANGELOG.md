@@ -1,5 +1,42 @@
 # Changelog
 
+## 1.6.0 — 2026-11-25
+Fixes for everything found in testing 1.5.0, plus the requested features.
+
+**Fixed**
+- **Choppy audio while the window is visible.** Drawing the spectrum, waterfall and graphs used about 75% of a CPU core at full-screen size and blocked the audio for up to 20 ms at a time. Now it's about 30%:
+  - Axes are cached, curves are thinned to screen resolution, and labels are cached.
+  - The waterfall adds a line instead of rebuilding the picture each frame.
+  - Stale frames are dropped instead of queuing up.
+  - The audio hand-off is twice as long (43 ms).
+  - On Windows, Skywave asks not to be power-throttled and runs its DSP thread at a higher priority.
+- **rtl_tcp:**
+  - Backlog is capped at about 0.5 s, down from about 3 s.
+  - A dropped or frozen link reconnects automatically instead of stopping with "timed out", and scanning carries on.
+  - About 0.25 s of old-frequency data is discarded after each retune, so the scanner no longer acts on the previous frequency.
+  - The status bar has a network meter.
+  - There's a warning (and a Radio-tab hint) when the sample rate is too high for the link. Use 1.024 Msps on Wi-Fi.
+- **Scan order:**
+  - Each sweep goes up the band in order, like a hardware scanner. It used to jump to the loudest signal.
+  - After a stop it carries on up the same window instead of skipping to the next one.
+  - Windows are no longer centred on a channel, so the dongle's centre spike no longer causes false stops.
+  - Mirror images of strong signals are ignored.
+- **New VFOs:**
+  - A new VFO no longer lands on top of an existing one, which made that one look "wiped out". It goes on the next free channel up.
+  - It copies the squelch, tone squelch, AGC and noise reduction of the VFO you're on, so the squelch no longer jumps to Off.
+- **Typing box:** the frequency typing box closes when you tune some other way, so it can't show an old frequency or send you back to it with Enter.
+- **Display follows tuning when zoomed:** the knobs, wheel and arrow keys no longer run off the edge of the screen when zoomed in.
+- **Side panel shrinks with the window:** the Radio tab (and Scan, Record, Bookmarks) no longer cut off on the right. The long labels are shorter, and the full text is in tooltips.
+
+**Added**
+- **Zoom bar** in the spectrum's top-right corner: −, a span list (Full, 1 MHz, 500, 200, 100, 50 kHz) and +, centred on the VFO. Ctrl+= / Ctrl+− / Ctrl+0 also work. The zoom is remembered between sessions.
+- **★ Favorites:** the star next to *Go to* (or Ctrl+Shift+D) adds or removes the current frequency, and *★ Favorites only* filters the Bookmarks tab.
+- **Bookmarks remember squelch and tone squelch.** Older bookmarks leave them as they are.
+- **VFO presets** (VFOs tab): save the current set of VFOs under a name and load it back with every VFO's frequency, mode, bandwidth, squelch, tone, volume and pan.
+- **Display rate** setting (Display tab, default 20 per second).
+- `skywave --check-driver` (added in 1.5.0-2) reports which RTL-SDR driver loaded.
+
+
 ## 1.5.0 — 2026-11-18
 **Fixed (Linux packages 1.5.0-2, 2026-11-21)**
 - **Start no longer fails on Ubuntu with `undefined symbol: rtlsdr_set_dithering`.** The .deb and AppImage now include their own RTL-SDR driver, as the Windows build always did. They no longer rely on the distro's `librtlsdr`, which lacks that function.

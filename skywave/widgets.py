@@ -90,6 +90,10 @@ class FreqDisplay(QWidget):
     def setValue(self, v, emit=False):
         v = max(0.0, min(float(v), 9_999_999_999))
         if v != self.value:
+            if not emit and self.edit.isVisible():
+                # tuned some other way (knob, spectrum, bookmark…) while the typing box was open:
+                # close it so it can't show — or send you back to — the old frequency
+                self.edit.hide()
             self.value = v
             self.update()
             if emit:
@@ -568,3 +572,22 @@ class TuneViewBox(pg.ViewBox):
             ev.accept()
         else:
             super().mouseClickEvent(ev)
+
+
+def speed_up_plot(plot, curves=()):
+    """Make a pyqtgraph plot cheap to redraw 20-30 times a second.
+
+    * Axes (with their grid lines) are drawn once into a cached pixmap and reused until the
+      range or size changes, instead of re-rendering every label on every frame.
+    * Curves are thinned to about one point per screen pixel (keeping peaks), and only the
+      visible part is drawn when zoomed in.
+    """
+    from PyQt6.QtWidgets import QGraphicsItem
+    for name in ("left", "bottom", "right", "top"):
+        ax = plot.getAxis(name)
+        if ax is not None:
+            ax.setCacheMode(QGraphicsItem.CacheMode.DeviceCoordinateCache)
+    for c in curves:
+        c.setDownsampling(auto=True, method="peak")
+        c.setClipToView(True)
+

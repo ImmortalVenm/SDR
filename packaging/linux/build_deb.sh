@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 VERSION=$(python3 -c "import sys; sys.path.insert(0,'.'); from skywave.version import __version__; print(__version__)")
 ARCH=$(dpkg --print-architecture)
-DEB_REVISION=${DEB_REVISION:-2}      # 1.5.0-2 = the build with the bundled RTL-SDR driver
+DEB_REVISION=${DEB_REVISION:-1}
 DEBVER=${VERSION}-${DEB_REVISION}
 PKG=dist/deb/skywave-sdr_${DEBVER}_${ARCH}
 rm -rf "$PKG"

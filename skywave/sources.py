@@ -28,6 +28,10 @@ def u8_to_iq(buf: bytes) -> np.ndarray:
     return (a[0::2] + 1j * a[1::2]).astype(np.complex64)
 
 
+class SourceWarning(Exception):
+    """Something the user should know about, but the radio keeps running (e.g. reconnecting)."""
+
+
 class SourceError(Exception):
     pass
 
@@ -65,6 +69,11 @@ class Source:
     name = "source"
     tunable = True
     realtime = True
+    retune_settle_s = 0.1      # data still arriving from the old frequency after a retune
+
+    def status(self):
+        """Extra text for the status bar (e.g. network health), or None."""
+        return None
 
     def __init__(self):
         self.sample_rate = 2_400_000
@@ -245,10 +254,20 @@ class RtlSdrSource(Source):
 
 # ---------------------------------------------------------------------------
 class RtlTcpSource(Source):
-    """Network client for rtl_tcp (run `rtl_tcp -a <LAN IP>` on the machine with the dongle)."""
+    """Network client for rtl_tcp (run `rtl_tcp -a <LAN IP>` on the machine with the dongle).
+
+    Over Wi-Fi the stream (2 bytes per sample: 4.8 MB/s at 2.4 Msps) often arrives in bursts.
+    This client keeps at most about half a second of backlog (dropping the oldest data rather
+    than falling further and further behind), measures how much of the stream is actually
+    arriving, and reconnects by itself if the link drops.
+    """
     name = "rtl_tcp (network)"
+    retune_settle_s = 0.25     # socket + server buffers still hold old-frequency samples
 
     CMD_FREQ, CMD_RATE, CMD_GAIN_MODE, CMD_GAIN, CMD_PPM, CMD_AGC = 1, 2, 3, 4, 5, 8
+    MAX_BACKLOG_S = 0.5
+    RECV_TIMEOUT_S = 4.0
+    RECONNECT_FOR_S = 60.0
 
     def __init__(self, host="127.0.0.1", port=1234):
         super().__init__()
@@ -259,26 +278,43 @@ class RtlTcpSource(Source):
         self._run = False
         self._lock = threading.Lock()
         self.tuner = None
+        self.q = queue.Queue(maxsize=max(4, int(self.MAX_BACKLOG_S * 30)))
+        self.reconnects = 0
+        self._rx_bytes = 0
+        self._rx_t0 = time.monotonic()
+        self.rx_ratio = 1.0          # share of the expected data rate actually arriving (5 s average)
+        self._slow_since = None
+        self._warned_slow = 0.0
 
-    def open(self):
+    # ---------------------------------------------------------------- connection
+    def _connect(self, timeout=5):
         try:
-            self.sock = socket.create_connection((self.host, self.port), timeout=5)
+            sock = socket.create_connection((self.host, self.port), timeout=timeout)
         except OSError as e:
             raise SourceError(f"Could not connect to rtl_tcp at {self.host}:{self.port}: {e}\n\n"
                               "Start it on the remote machine with:  rtl_tcp -a <that machine's LAN IP>\n"
                               "(rtl_tcp has no password — use it only on your home network.)")
-        self.sock.settimeout(5)
+        sock.settimeout(self.RECV_TIMEOUT_S)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
+        except OSError:
+            pass
+        with self._lock:
+            self.sock = sock
         hdr = self._recv_exact(12)
         if hdr[:4] != b"RTL0":
             raise SourceError("Server did not answer with an rtl_tcp header")
-        self.tuner, ngains = struct.unpack(">II", hdr[4:12])
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+        self.tuner, _ngains = struct.unpack(">II", hdr[4:12])
         self._cmd(self.CMD_RATE, self.sample_rate)
         self._cmd(self.CMD_FREQ, self.center_freq)
         self._send_gain()
         if self.ppm:
             self._cmd(self.CMD_PPM, self.ppm)
+
+    def open(self):
+        self._connect()
         self._run = True
+        self._rx_t0 = time.monotonic()
         self._thread = threading.Thread(target=self._reader, daemon=True, name="rtltcp-reader")
         self._thread.start()
 
@@ -292,19 +328,83 @@ class RtlTcpSource(Source):
         return bytes(buf)
 
     def _reader(self):
-        try:
-            while self._run:
-                n = self.block_size() * 2
-                self._put(self._recv_exact(n))
-        except Exception as e:
-            if self._run:
-                self._put(SourceError(f"rtl_tcp: {e}"))
+        while self._run:
+            try:
+                while self._run:
+                    data = self._recv_exact(self.block_size() * 2)
+                    self._count(len(data))
+                    self._put(data)
+            except Exception as e:
+                if not self._run:
+                    return
+                self._put(SourceWarning(f"rtl_tcp: connection lost ({e}) — reconnecting…"))
+                if not self._reconnect():
+                    self._put(SourceError(f"rtl_tcp: lost the connection to {self.host}:{self.port} and "
+                                          f"could not reconnect for {self.RECONNECT_FOR_S:.0f} s ({e}).\n\n"
+                                          "Check that rtl_tcp is still running on the other machine."))
+                    return
+                self.reconnects += 1
+                self._put(SourceWarning("rtl_tcp: reconnected"))
 
-    def _cmd(self, cmd, value):
-        if self.sock is None:
-            return
+    def _reconnect(self):
+        t_end = time.monotonic() + self.RECONNECT_FOR_S
+        while self._run and time.monotonic() < t_end:
+            self._close_sock()
+            try:
+                self._connect(timeout=3)
+                self.flush()
+                return True
+            except Exception:
+                time.sleep(2)
+        return False
+
+    def _close_sock(self):
         with self._lock:
-            self.sock.sendall(struct.pack(">Bi", cmd, int(value)))
+            sock, self.sock = self.sock, None
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            sock.close()
+
+    # ---------------------------------------------------------------- network health
+    def _count(self, n):
+        self._rx_bytes += n
+        now = time.monotonic()
+        dt = now - self._rx_t0
+        if dt >= 1.0:
+            ratio = self._rx_bytes / (2.0 * self.sample_rate * dt)
+            self.rx_ratio = 0.8 * self.rx_ratio + 0.2 * min(ratio, 1.5)
+            self._rx_bytes = 0
+            self._rx_t0 = now
+            if self.rx_ratio < 0.92:
+                self._slow_since = self._slow_since or now
+                if now - self._slow_since > 5 and now - self._warned_slow > 120:
+                    self._warned_slow = now
+                    self._put(SourceWarning(
+                        f"rtl_tcp can't keep up at {self.sample_rate/1e6:.3g} Msps — only "
+                        f"{self.rx_ratio*100:.0f}% of the data is arriving. Over Wi-Fi choose "
+                        "1.024 Msps in the Radio tab."))
+            else:
+                self._slow_since = None
+
+    def status(self):
+        backlog = self.q.qsize() / 30.0
+        txt = f"network {min(self.rx_ratio, 1.0)*100:.0f}% · backlog {backlog:.1f} s"
+        if self.reconnects:
+            txt += f" · reconnected {self.reconnects}×"
+        return txt
+
+    # ---------------------------------------------------------------- control
+    def _cmd(self, cmd, value):
+        with self._lock:
+            if self.sock is None:
+                return
+            try:
+                self.sock.sendall(struct.pack(">Bi", cmd, int(value)))
+            except OSError:
+                pass            # the reader notices the broken link and reconnects
 
     def _send_gain(self):
         if self.gain is None:
@@ -315,15 +415,9 @@ class RtlTcpSource(Source):
 
     def close(self):
         self._run = False
-        if self.sock:
-            try:
-                self.sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            self.sock.close()
+        self._close_sock()
         if self._thread:
             self._thread.join(timeout=2)
-        self.sock = None
 
     def set_center_freq(self, f):
         super().set_center_freq(f)

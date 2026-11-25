@@ -6,9 +6,9 @@ A desktop receiver for RTL-SDR dongles (built for the Nooelec NESDR Mini / R820T
 
 **Receiving**
 - **Channel and fine-tune knobs**: endless 24-click knobs. Channel steps by the Step size; Fine steps 10 Hz to 1 kHz depending on mode.
-- Spectrum and waterfall display. Click to tune, drag VFOs, and drag the passband edges to set bandwidth. Ctrl+wheel zooms. The waterfall has time stamps, and the band plan and bookmarks are drawn on the spectrum.
+- Spectrum and waterfall display. Click to tune, drag VFOs, and drag the passband edges to set bandwidth. **Zoom** with the − / + buttons or the span list (Full … 50 kHz) in the spectrum's corner, or Ctrl+wheel; when zoomed in, the display follows the tuning line. The waterfall has time stamps, and the band plan and bookmarks are drawn on the spectrum.
 - WFM with a real stereo decoder (~30 dB separation) and **RDS/RBDS**, which shows the station name, RadioText, programme type and **K/W call sign**. Also NFM, AM, USB, LSB and CW.
-- **Up to 8 VFOs** inside the sampled bandwidth. Each one has its own mode, bandwidth, squelch, volume, pan, AGC, noise reduction, tone squelch and decoder.
+- **Up to 8 VFOs** inside the sampled bandwidth. Each one has its own mode, bandwidth, squelch, volume, pan, AGC, noise reduction, tone squelch and decoder. A new VFO goes on the next free channel and copies the squelch and tone of the VFO you're on. **VFO presets** save a whole set of VFOs and load it back in one click.
 - **Audio DSP:**
   - Noise reduction with Light, Medium and Strong settings
   - An automatic notch that removes whistles and heterodynes
@@ -20,7 +20,8 @@ A desktop receiver for RTL-SDR dongles (built for the Nooelec NESDR Mini / R820T
 
 **Finding signals**
 - **Parallel scanner**: it checks every channel in the 2.4 MHz window at once, so a full 118–137 MHz airband sweep takes about 2.5 s. It has presets, lockouts, hold, an activity log, and optional per-hit recordings.
-- Bookmarks with groups and search. You can import from **SDR#** (`frequencies.xml`), **Gqrx** (`bookmarks.csv`), **SDR++** (`frequency_manager_config.json`) or CSV.
+- **★ Favorites**: one click (or Ctrl+Shift+D) adds the current frequency; *★ Favorites only* filters the list.
+- Bookmarks with groups and search; they remember the squelch and tone squelch. You can import from **SDR#** (`frequencies.xml`), **Gqrx** (`bookmarks.csv`), **SDR++** (`frequency_manager_config.json`) or CSV.
 
 **Recording and replay**
 - Audio WAV recording, optionally written only while the squelch is open. Raw IQ recording that you can play back and tune around in later.
@@ -51,13 +52,13 @@ A desktop receiver for RTL-SDR dongles (built for the Nooelec NESDR Mini / R820T
 
 ### Ubuntu / Debian — .deb
 ```bash
-sudo apt install ./skywave-sdr_1.5.0-2_amd64.deb
+sudo apt install ./skywave-sdr_1.6.0-1_amd64.deb
 ```
 This installs the app to `/opt/skywave-sdr`, adds a menu entry and the `skywave` command, adds a **udev rule** so you don't need root to use the dongle, and blacklists the DVB-T TV driver.
 
 ### Any Linux — AppImage
 ```bash
-chmod +x SkywaveSDR-1.5.0-x86_64.AppImage && ./SkywaveSDR-1.5.0-x86_64.AppImage
+chmod +x SkywaveSDR-1.6.0-x86_64.AppImage && ./SkywaveSDR-1.6.0-x86_64.AppImage
 ```
 An AppImage can't install udev rules. Either install the `rtl-sdr` package (it ships them) or use the .deb.
 
@@ -79,6 +80,8 @@ Notes:
 
 ## Using the dongle on the Dell (rtl_tcp)
 Stop dump1090 first, because only one program can use the dongle at a time. Then run `sudo apt install rtl-sdr && rtl_tcp -a <the Dell's LAN IP> -p 1234` (rtl_tcp has no password, so only do this on your home network and never forward port 1234 on your router). In Skywave go to Radio → Source → *rtl_tcp*, enter the Dell's IP, and click *Apply & restart*.
+
+Over **Wi-Fi**, set *Sample rate* to **1.024 Msps** (about 16 Mbit/s; 2.4 Msps needs about 38 Mbit/s non-stop) and turn off Wi-Fi power saving on the Dell (`sudo iw dev <wlan> set power_save off`). The status bar shows a network meter (how much of the stream is arriving, and the backlog); Skywave keeps at most about half a second of backlog and reconnects by itself if the link drops.
 
 ## Recipes
 - **APRS in the background:** Ctrl+N to add a VFO, put it on 144.390 NFM, and set *Decoder* to APRS. Keep listening on another VFO in the same 2.4 MHz window, e.g. 146.520.
@@ -102,7 +105,8 @@ Map tiles come from openstreetmap.org and are cached in the settings folder. You
 | M | Mute | Ctrl+D | Bookmark frequency |
 | PgUp / PgDn | Next/previous bookmark | Ctrl+R | Record audio |
 | F5 / Shift+F5 | Scan, pause, resume / stop scanning | Home | Show/hide waterfall |
-| Ctrl+0 | Reset zoom | F11 | Fullscreen |
+| Ctrl+0 | Zoom: full width | F11 | Fullscreen |
+| Ctrl+= / Ctrl+− | Zoom in / out on the VFO | Ctrl+Shift+D | ★ Favorite on/off |
 | Ctrl+M | Spectrum ⇄ APRS Map | +/− (on map) | Zoom map |
 | F2 | Type a frequency | Double-click frequency | Type a frequency |
 
@@ -114,6 +118,7 @@ Settings, bookmarks, the activity log, `packets.log` and `skywave.log` are store
 Older `~/.skywave` settings are migrated automatically. Recordings go to `~/Skywave Recordings`.
 
 ## Troubleshooting
+- **Choppy audio**: lower *Display → Display rate*, make the window smaller, or hide the Audio spectrum / Signal history panels. With rtl_tcp over Wi-Fi, see the rtl_tcp section above.
 - **"usb_claim_interface error"**: another program (dump1090, rtl_tcp, or the DVB driver) has the dongle.
 - **`undefined symbol: rtlsdr_set_dithering`**: your copy is missing the bundled RTL-SDR driver. Install the 1.5.0-2 or newer .deb, or when running from source run `pip install pyrtlsdrlib`.
 - **No sound**: the status bar says "no audio device". On Linux, install `libportaudio2`.
