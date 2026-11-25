@@ -51,6 +51,9 @@ class AudioView(QWidget):
         self.p.setLabel("bottom", "kHz")
         self.freqs = np.fft.rfftfreq(2048, 1 / AUDIO_RATE) / 1e3
         self.curve = self.p.plot(pen=pg.mkPen("#5cf2b0", width=1), fillLevel=-140, brush=(92, 242, 176, 35))
+        from .widgets import speed_up_plot
+        speed_up_plot(self.p, (self.curve,))
+        speed_up_plot(self.w)
         self.p.setYRange(-110, -10, padding=0)
         self.p.getAxis("left").setTicks([[(-100, "-100"), (-60, "-60"), (-20, "-20")]])
         self.set_max_khz(6)
@@ -107,6 +110,8 @@ class HistoryView(QWidget):
         self.pw.setBackground("#080c10")
         self.pw.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         _style(self.pw.getPlotItem())
+        from .widgets import speed_up_plot
+        speed_up_plot(self.pw.getPlotItem())
         self.pw.setLabel("bottom", "seconds ago")
         self.pw.getAxis("left").setWidth(36)
         self.pw.addLegend(offset=(6, 4), labelTextColor="#9fb3c2")

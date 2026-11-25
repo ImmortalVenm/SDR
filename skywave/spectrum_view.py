@@ -15,6 +15,14 @@ WF_ROWS = 360
 WF_COLS = 1024
 
 
+def _cached_text(*a, **kw):
+    """A pyqtgraph TextItem whose text is rendered once into a pixmap, not on every frame."""
+    from PyQt6.QtWidgets import QGraphicsItem
+    t = pg.TextItem(*a, **kw)
+    t.textItem.setCacheMode(QGraphicsItem.CacheMode.DeviceCoordinateCache)
+    return t
+
+
 def _pool_max(x, cols):
     n = len(x)
     if n <= cols:
@@ -71,6 +79,9 @@ class SpectrumView(QWidget):
                                   fillLevel=-300, brush=(80, 170, 230, 45))
         self.noise_line = pg.InfiniteLine(angle=0, pen=pg.mkPen("#3d5466", style=Qt.PenStyle.DashLine))
         self.p1.addItem(self.noise_line)
+        from .widgets import speed_up_plot
+        speed_up_plot(self.p1, (self.curve, self.peak_curve))
+        speed_up_plot(self.p2)
 
         # waterfall
         self.img = pg.ImageItem()
@@ -80,7 +91,7 @@ class SpectrumView(QWidget):
         self.time_marks = True
         self._tm_items = []
         for _ in range(16):
-            t = pg.TextItem("", color=(220, 230, 240, 170), anchor=(0, 0.5))
+            t = _cached_text("", color=(220, 230, 240, 170), anchor=(0, 0.5))
             t.setZValue(40)
             self.p2.addItem(t, ignoreBounds=True)
             self._tm_items.append(t)
@@ -98,14 +109,14 @@ class SpectrumView(QWidget):
             e.sigDragged.connect(self._edge_dragged)
             self.p1.addItem(e)
             self._edges.append(e)
-        self.stopped_text = pg.TextItem("", color="#9fb3c2", anchor=(0.5, 0.5))
+        self.stopped_text = _cached_text("", color="#9fb3c2", anchor=(0.5, 0.5))
         self.stopped_text.setZValue(50)
         self.p1.addItem(self.stopped_text, ignoreBounds=True)
-        self.rds_text = pg.TextItem("", color="#9fe6ff", anchor=(1, 0))
+        self.rds_text = _cached_text("", color="#9fe6ff", anchor=(1, 0))
         self.rds_text.setZValue(30)
         self.p1.addItem(self.rds_text, ignoreBounds=True)
 
-        self.hover = pg.TextItem("", color="#cfe3f1", anchor=(0, 1))
+        self.hover = _cached_text("", color="#cfe3f1", anchor=(0, 1))
         self.hover.setZValue(30)
         self.p1.addItem(self.hover, ignoreBounds=True)
         self.p1.scene().sigMouseMoved.connect(self._mouse_moved)
@@ -170,7 +181,7 @@ class SpectrumView(QWidget):
         self._rebuild_overlays()
 
     def clear_waterfall(self):
-        self.wf.fill(-200)
+        self._wf2.fill(-200)
 
     # ------------------------------------------------------------- updates
     @staticmethod
@@ -204,7 +215,7 @@ class SpectrumView(QWidget):
                 r1 = pg.LinearRegionItem(movable=False, pen=pg.mkPen(None))
                 r2 = pg.LinearRegionItem(movable=False, pen=pg.mkPen(None))
                 line2 = pg.InfiniteLine(angle=90, movable=False)
-                lbl = pg.TextItem("", anchor=(0, 1))
+                lbl = _cached_text("", anchor=(0, 1))
                 for it in (r1, r2):
                     it.setZValue(5)
                 line.setZValue(20)
@@ -330,8 +341,7 @@ class SpectrumView(QWidget):
         row = _pool_max(db, WF_COLS)
         if len(row) != self.wf.shape[1]:
             self.wf = np.full((WF_ROWS, len(row)), -200.0, np.float32)
-        self.wf[1:] = self.wf[:-1]
-        self.wf[0] = row
+        self._wf_push(row)
         self.row_t[1:] = self.row_t[:-1]
         self.row_t[0] = time.time()
         self._update_time_marks()
@@ -371,15 +381,16 @@ class SpectrumView(QWidget):
         if old_c is not None and old_fs == fs:
             shift = int(round((old_c - center) / (fs / cols)))
             if abs(shift) >= cols:
-                self.wf.fill(-200)
+                self._wf2.fill(-200)
             elif shift > 0:
                 self.wf[:, shift:] = self.wf[:, :-shift].copy()
                 self.wf[:, :shift] = -200
             elif shift < 0:
                 self.wf[:, :shift] = self.wf[:, -shift:].copy()
                 self.wf[:, shift:] = -200
+            self._wf_sync()
         else:
-            self.wf.fill(-200)
+            self._wf2.fill(-200)
         lo, hi = (center - fs / 2) / 1e6, (center + fs / 2) / 1e6
         self.vb1.setLimits(xMin=lo, xMax=hi)
         self.vb2.setLimits(xMin=lo, xMax=hi)
@@ -394,6 +405,72 @@ class SpectrumView(QWidget):
                 a = min(max(x - span / 2, lo), hi - span)
                 self.p1.setXRange(a, a + span, padding=0)
         self._overlay_timer.start()
+
+    # ------------------------------------------------------------------ waterfall buffer
+    # A ring buffer twice the height, both halves kept identical: the newest WF_ROWS rows are
+    # always one contiguous slice, so adding a line writes one row instead of shifting the
+    # whole picture. `self.wf` is that slice (newest row first); code that edits it in place
+    # (clear, sideways shift after a retune) calls _wf_sync() afterwards.
+    @property
+    def wf(self):
+        return self._wf2[self._wfp:self._wfp + WF_ROWS]
+
+    @wf.setter
+    def wf(self, arr):
+        arr = np.asarray(arr, np.float32)
+        self._wf2 = np.concatenate((arr, arr))
+        self._wfp = 0
+
+    def _wf_sync(self):
+        p, r = self._wfp, WF_ROWS
+        self._wf2[p + r:] = self._wf2[p:r]
+        self._wf2[:p] = self._wf2[r:r + p]
+
+    def _wf_push(self, row):
+        self._wfp = (self._wfp - 1) % WF_ROWS
+        self._wf2[self._wfp] = row
+        self._wf2[self._wfp + WF_ROWS] = row
+
+    # ------------------------------------------------------------------ zoom
+    def full_span(self):
+        return float(self.fs) if self.fs else 0.0
+
+    def view_span(self):
+        (v0, v1), _ = self.vb1.viewRange()
+        return (v1 - v0) * 1e6
+
+    def zoom_to(self, span_hz, around=None):
+        """Show `span_hz` of spectrum centred on `around` (Hz), kept inside what the dongle sees."""
+        if self.center is None:
+            return
+        lo, hi = (self.center - self.fs / 2) / 1e6, (self.center + self.fs / 2) / 1e6
+        span = min(max(span_hz, 10e3), self.fs) / 1e6
+        x = (around if around is not None else self.center) / 1e6
+        a = min(max(x - span / 2, lo), hi - span)
+        self.p1.setXRange(a, a + span, padding=0)
+
+    def zoom_by(self, factor, around=None):
+        self.zoom_to(self.view_span() * factor, around)
+
+    def keep_visible(self, f, margin=0.1):
+        """When zoomed in, scroll so frequency `f` stays on screen (with a margin), like a
+        receiver's display following the dial. Does nothing at full width."""
+        if self.center is None:
+            return
+        (v0, v1), _ = self.vb1.viewRange()
+        span = v1 - v0
+        lo, hi = (self.center - self.fs / 2) / 1e6, (self.center + self.fs / 2) / 1e6
+        if span >= (hi - lo) * 0.98:
+            return
+        x, m = f / 1e6, span * margin
+        if x < v0 + m:
+            a = x - m
+        elif x > v1 - m:
+            a = x + m - span
+        else:
+            return
+        a = min(max(a, lo), hi - span)
+        self.p1.setXRange(a, a + span, padding=0)
 
     def reset_zoom(self):
         if self.center is not None:
@@ -429,7 +506,7 @@ class SpectrumView(QWidget):
                 if row == len(label_ends):
                     label_ends.append(0)
                 label_ends[row] = x + w
-                txt = pg.TextItem(b.name, color=c, anchor=(0, 0))
+                txt = _cached_text(b.name, color=c, anchor=(0, 0))
                 txt.setPos(x, self.db_max - row * (self.db_max - self.db_min) * 0.07)
                 self.p1.addItem(txt, ignoreBounds=True)
                 self._band_items.append(txt)
@@ -438,16 +515,19 @@ class SpectrumView(QWidget):
             if len(vis) <= 200:
                 top = self.db_max - (self.db_max - self.db_min) * 0.30
                 ends = [-1e9, -1e9]
-                for b in vis:
-                    x = b.freq / 1e6
-                    tick = pg.PlotDataItem([x, x], [self.db_min, top], pen=pg.mkPen((255, 230, 120, 45), width=1))
+                if vis:   # all the marker lines as ONE item (was one item per bookmark)
+                    xs = np.repeat([b.freq / 1e6 for b in vis], 2)
+                    ys = np.tile([self.db_min, top], len(vis))
+                    tick = pg.PlotDataItem(xs, ys, connect="pairs", pen=pg.mkPen((255, 230, 120, 45), width=1))
                     self.p1.addItem(tick, ignoreBounds=True)
                     self._bm_items.append(tick)
+                for b in vis:
+                    x = b.freq / 1e6
                     half = (len(b.name) * 3.6 + 6) * mhz_per_px
                     for row in range(2):
                         if x - half > ends[row]:
                             ends[row] = x + half
-                            lbl = pg.TextItem(b.name, color="#ffe68a", anchor=(0.5, 1))
+                            lbl = _cached_text(b.name, color="#ffe68a", anchor=(0.5, 1))
                             lbl.setPos(x, top + row * (self.db_max - self.db_min) * 0.07)
                             self.p1.addItem(lbl, ignoreBounds=True)
                             self._bm_items.append(lbl)

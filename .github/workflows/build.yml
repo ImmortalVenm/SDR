@@ -11,8 +11,8 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with: { python-version: "3.12" }
       - name: System libraries
         run: sudo apt-get update && sudo apt-get install -y libportaudio2 libxcb-cursor0 libegl1 libxkbcommon-x11-0
@@ -28,8 +28,8 @@ jobs:
     needs: test
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with: { python-version: "3.12" }
       - run: pip install -r requirements.txt pyinstaller
       - name: Version
@@ -48,7 +48,7 @@ jobs:
         run: |
           choco install innosetup -y --no-progress
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DMyAppVersion=${{ steps.v.outputs.version }} packaging\windows\skywave.iss
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: SkywaveSDR-windows
           path: dist/installer/*.exe
@@ -57,11 +57,13 @@ jobs:
     needs: test
     runs-on: ubuntu-22.04   # older glibc = runs on more distros
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with: { python-version: "3.12" }
       - name: System libraries
-        run: sudo apt-get update && sudo apt-get install -y libportaudio2 libxcb-cursor0 libegl1 libxkbcommon-x11-0 librtlsdr0 libfuse2
+        run: sudo apt-get update && sudo apt-get install -y libportaudio2 libxcb-cursor0 libegl1 libxkbcommon-x11-0 librtlsdr0 libfuse2 appstream
+      - name: Validate AppStream metadata
+        run: appstreamcli validate --no-net --explain packaging/linux/skywave.appdata.xml
       - run: pip install -r requirements.txt pyinstaller
       - run: pyinstaller --noconfirm packaging/skywave.spec
       - name: Frozen self-test
@@ -71,7 +73,7 @@ jobs:
           dist/skywave/skywave --selftest
       - run: bash packaging/linux/build_deb.sh
       - run: bash packaging/linux/build_appimage.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: SkywaveSDR-linux
           path: |
@@ -84,8 +86,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions: { contents: write }
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
         with: { name: SkywaveSDR-linux, path: artifacts/linux }
       - name: Hand-built Windows installer (release-assets branch)
         run: |

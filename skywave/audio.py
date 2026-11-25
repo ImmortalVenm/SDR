@@ -41,7 +41,7 @@ def list_output_devices():
 
 
 class AudioSink:
-    def __init__(self, rate=AUDIO_RATE, target_ms=150, max_ms=800, device=None):
+    def __init__(self, rate=AUDIO_RATE, target_ms=150, max_ms=500, device=None):
         self.rate = rate                 # rate the engine writes at (48 kHz)
         self.volume = 0.6
         self.muted = False
@@ -63,6 +63,8 @@ class AudioSink:
         self._rs_last = np.zeros(2, np.float32)
         self._last_reopen = 0.0
         self._callbacks = 0
+        self._last_underrun = 0.0
+        self._last_shrink = 0.0
         self._tone = None
         self.open(device)
 
@@ -94,7 +96,7 @@ class AudioSink:
         for rate in rates:
             try:
                 self.stream = sd.OutputStream(samplerate=rate, channels=2, dtype="float32",
-                                              blocksize=1024, latency="high", device=dev,
+                                              blocksize=2048, latency="high", device=dev,
                                               callback=self._cb, finished_callback=self._finished)
                 self.stream.start()
                 self.dev_rate = rate
@@ -200,8 +202,16 @@ class AudioSink:
             if n < frames:
                 self.underruns += 1
                 self._primed = False
-                # grow the cushion a little after each underrun (max 400 ms)
-                self.target = min(self.target + int(0.025 * self.rate), int(0.4 * self.rate))
+                # grow the cushion a little after each underrun (max 300 ms)…
+                self.target = min(self.target + int(0.025 * self.rate), int(0.3 * self.rate))
+                self._last_underrun = time.monotonic()
+            elif self.target > self.base_target:
+                # …and give it back once things have been smooth for a while, so a bad
+                # minute doesn't leave you with extra delay for the rest of the session
+                now = time.monotonic()
+                if now - self._last_underrun > 30 and now - self._last_shrink > 10:
+                    self.target = max(self.base_target, self.target - int(0.025 * self.rate))
+                    self._last_shrink = now
         g = 0.0 if self.muted else self.volume
         out[:n] = data * g
         out[n:] = 0

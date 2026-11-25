@@ -54,6 +54,8 @@ class Scanner:
         self.hang = 2.0                   # s to wait after a signal drops
         self.settle_frames = 3
         self.passband_ratio = 0.6         # share of channel bw checked for energy
+        self.image_reject_db = 15.0       # ignore a channel whose mirror image is this much stronger
+        self.settle_s = 0.0               # extra settle time after a hop (set higher for rtl_tcp)
         self.lockouts = set()
         self.on_hit_start = None
         self.on_hit_end = None
@@ -64,6 +66,7 @@ class Scanner:
         self.cur = None
         self.hit = None
         self.sweeps = 0
+        self._last_idx = -1               # channel index (within the window) of the last stop
 
     # ------------------------------------------------------------------
     @staticmethod
@@ -92,6 +95,13 @@ class Scanner:
             w.center = (f0 + f1) / 2
             if len(w.channels) == 1:
                 w.center = f0 - fs / 8  # keep a lone channel off the DC bin
+            else:
+                # the dongle's centre spike sits at w.center: move the centre half-way between two
+                # channels so none of them lands on it (or near it)
+                near = min(w.channels, key=lambda c: abs(c.freq - w.center))
+                half = (w.channels[1].freq - w.channels[0].freq) / 2
+                if abs(near.freq - w.center) < half:
+                    w.center = near.freq + half * (1 if near.freq <= w.center else -1)
             wins.append(w)
         return wins
 
@@ -165,7 +175,23 @@ class Scanner:
         if self.hit:
             self._end_hit()
         self.held = False
-        self._next_window()
+        if self.state == "hold":
+            self._continue_up(time.monotonic())   # next channel up, like a scanner's Skip
+        else:
+            self._next_window()
+
+    def _continue_up(self, now):
+        """After a stop: keep searching the channels above it in this window; the window is
+        left after one quiet dwell (or straight away at the top)."""
+        w = self.windows[self.wi]
+        if self._last_idx >= len(w.channels) - 1:
+            if len(self.windows) > 1:
+                self._next_window()
+                return
+            self._last_idx = -1               # single window: start again from the bottom
+            self.sweeps += 1
+        self.state = "search"
+        self._t_search = now
 
     # ------------------------------------------------------------------
     def _status(self, s):
@@ -179,6 +205,8 @@ class Scanner:
         w = self.windows[self.wi]
         self._target_center = w.center
         self._frames_ok = 0
+        self._last_idx = -1
+        self._t_hop = time.monotonic()
         self.state = "settle"
         self._t_search = time.monotonic()
         first = w.channels[0]
@@ -214,7 +242,7 @@ class Scanner:
                 if not all(abs(c.freq - fr["center"]) < fr["fs"] / 2 for c in w.channels):
                     return
             self._frames_ok += 1
-            if self._frames_ok < self.settle_frames:
+            if self._frames_ok < self.settle_frames or now - self._t_hop < self.settle_s:
                 return
             self.state = "search"
             self._t_search = now
@@ -225,23 +253,41 @@ class Scanner:
         if self.held and self.state != "hold":
             return                        # paused while searching: stay put
         if self.state == "search":
-            best, best_snr = None, -1e9
-            for ch in w.channels:
+            # like a hardware scanner: take the next active channel ABOVE the last stop, so each
+            # sweep goes up the band in order instead of jumping to the loudest signal
+            n = len(w.channels)
+            best, best_snr, best_i = None, -1e9, -1
+            for i in range(self._last_idx + 1, n):
+                ch = w.channels[i]
                 if round(ch.freq) in self.lockouts:
                     continue
                 if abs(ch.freq - fr["center"]) > fr["fs"] / 2 - ch.bw:
                     continue
                 s = snr_of(ch)
-                if s >= self.threshold and s > best_snr:
-                    best, best_snr = ch, s
+                if s < self.threshold:
+                    continue
+                # an RTL dongle shows a weak mirror of strong signals on the other side of the
+                # centre; skip a "signal" whose mirror is much stronger — it's only the image
+                mirror = 2 * fr["center"] - ch.freq
+                if abs(mirror - fr["center"]) < fr["fs"] / 2 - ch.bw:
+                    m = band_snr_db(fr["lin"], fr["enbw"], fr["noise_bin"], fr["center"], fr["fs"],
+                                    mirror, ch.bw * self.passband_ratio)
+                    if m - s > self.image_reject_db:
+                        continue
+                best, best_snr, best_i = ch, s, i
+                break
             if best is not None:
                 self.state = "hold"
                 self._t_last = now
+                self._last_idx = best_i
                 self._start_hit(best, best_snr)
             elif now - self._t_search > self.dwell and not self.held:
                 if len(self.windows) > 1:
                     self._next_window()
                 else:
+                    if self._last_idx >= 0:
+                        self.sweeps += 1
+                    self._last_idx = -1           # single window: back to the bottom
                     self._t_search = now
         elif self.state == "hold":
             s = snr_of(self.cur)
@@ -251,8 +297,4 @@ class Scanner:
                     self.hit.peak_snr = max(self.hit.peak_snr, s)
             elif now - self._t_last > self.hang and not self.held:
                 self._end_hit()
-                if len(self.windows) > 1:
-                    self._next_window()
-                else:
-                    self.state = "search"
-                    self._t_search = now
+                self._continue_up(now)

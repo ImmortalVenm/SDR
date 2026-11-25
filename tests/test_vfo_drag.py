@@ -1,5 +1,5 @@
 """Grabbing and dragging a narrow VFO on the spectrum and waterfall."""
-import os, sys, numpy as np
+import os, sys, time, numpy as np
 os.environ["QT_QPA_PLATFORM"] = "offscreen"; sys.path.insert(0, '.')
 from PyQt6.QtWidgets import QApplication
 from PyQt6.QtCore import Qt, QPoint, QPointF
@@ -24,6 +24,7 @@ def drag(p0, p1):
     QTest.mousePress(vp, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p0)
     for k in range(1, 13):
         QTest.mouseMove(vp, p0 + (p1 - p0) * k / 12); app.processEvents()
+        time.sleep(0.015)   # human pace: pyqtgraph ignores moves <10 ms apart
     QTest.mouseRelease(vp, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p1); app.processEvents()
 pxw = 12.5e3 / 1e6 / v.vb1.viewPixelSize()[0]
 print(f"NFM passband is {pxw:.1f} px wide; edge handles visible: {[e.isVisible() for e in v._edges]}")

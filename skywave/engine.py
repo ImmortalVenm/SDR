@@ -17,6 +17,7 @@ from PyQt6.QtCore import QObject, pyqtSignal
 from .audio import AudioSink
 from .dsp import AUDIO_RATE, Receiver, Spectrum
 from .recorder import WavRecorder
+from .sources import SourceWarning
 
 log = logging.getLogger("skywave.engine")
 
@@ -282,7 +283,9 @@ class Engine(QObject):
         self.source.set_center_freq(center)
         self.source.flush()
         self.spectrum.reset()
-        self._discard = 3  # blocks still in flight from the old frequency / PLL settling
+        # blocks still in flight from the old frequency / PLL settling (more over a network)
+        bps = self.fs / max(1, self.source.block_size())
+        self._discard = max(3, int(np.ceil(getattr(self.source, "retune_settle_s", 0.1) * bps)))
         self.seq += 1
 
     def tune(self, freq, center=None, vid=None):
@@ -383,6 +386,8 @@ class Engine(QObject):
 
     # ---------------------------------------------------------------- worker
     def _run(self):
+        from .realtime import boost_current_thread
+        boost_current_thread()
         last_emit = 0.0
         busy = 0.0
         span = 0.0
@@ -402,6 +407,11 @@ class Engine(QObject):
             try:
                 iq = src.read(timeout=0.5)
             except queue.Empty:
+                continue
+            except SourceWarning as e:           # e.g. rtl_tcp reconnecting: keep going
+                log.warning("%s", e)
+                self.warning.emit(str(e))
+                self.spectrum.reset()
                 continue
             except Exception as e:
                 self._running = False
@@ -513,7 +523,7 @@ class Engine(QObject):
             sq_open=a["sq_open"], stereo=a["stereo"], mode=a["mode"], bw=a["bw"], rds=a["rds"],
             ctcss=a["ctcss"], afft=self._audio_fft(),
             active=act.id, vfos=vfos, seq=self.seq, latency=self.audio.latency_ms,
-            dropped=src.dropped, load=self.load,
+            dropped=src.dropped, load=self.load, src_status=src.status(),
             rec_audio=self.audio_rec.seconds if self.audio_rec.active else None,
             rec_iq=self.iq_rec.seconds if self.iq_rec.active else None,
         ))
