@@ -8,6 +8,8 @@ rm -rf "$APPDIR"
 mkdir -p "$APPDIR/usr/lib/skywave"
 cp -a dist/skywave/. "$APPDIR/usr/lib/skywave/"
 cp packaging/linux/skywave.desktop "$APPDIR/"
+mkdir -p "$APPDIR/usr/share/metainfo"
+cp packaging/linux/skywave.appdata.xml "$APPDIR/usr/share/metainfo/skywave.appdata.xml"
 cp skywave/resources/skywave-256.png "$APPDIR/skywave.png"
 cat > "$APPDIR/AppRun" <<'RUN'
 #!/bin/sh

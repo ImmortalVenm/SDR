@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AppStream metadata: lets Linux software centres (GNOME Software, KDE Discover) and
+     AppImage tools show Skywave's name, description and version. -->
+<component type="desktop-application">
+  <id>io.github.immortalvenm.skywave</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-proprietary</project_license>
+  <name>Skywave SDR</name>
+  <summary>Receiver for RTL-SDR USB dongles</summary>
+  <description>
+    <p>
+      Skywave SDR turns an RTL-SDR USB dongle into a wide-band radio receiver with a live
+      spectrum and waterfall. It is receive only: it never transmits.
+    </p>
+    <ul>
+      <li>FM, AM, SSB and CW with up to eight VFOs at once</li>
+      <li>A scanner that checks a whole slice of spectrum in one go</li>
+      <li>FM stereo with RDS station names, and CTCSS tone squelch</li>
+      <li>APRS packet decoding with stations drawn on a map</li>
+      <li>Audio and IQ recording, time-shift and scheduled recordings</li>
+      <li>Remote dongles over the network with rtl_tcp</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">skywave.desktop</launchable>
+  <developer_name>James Trotter</developer_name>
+  <url type="homepage">https://github.com/ImmortalVenm/skywave-sdr</url>
+  <categories>
+    <category>HamRadio</category>
+    <category>Audio</category>
+  </categories>
+  <provides>
+    <binary>skywave</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="1.6.0" date="2026-11-25"/>
+    <release version="1.5.0" date="2026-11-18"/>
+  </releases>
+</component>

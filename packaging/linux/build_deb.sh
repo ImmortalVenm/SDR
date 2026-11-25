@@ -15,6 +15,8 @@ mkdir -p "$PKG/DEBIAN" "$PKG/opt/skywave-sdr" "$PKG/usr/bin" "$PKG/usr/share/app
 cp -a dist/skywave/. "$PKG/opt/skywave-sdr/"
 ln -s /opt/skywave-sdr/skywave "$PKG/usr/bin/skywave"
 cp packaging/linux/skywave.desktop "$PKG/usr/share/applications/"
+mkdir -p "$PKG/usr/share/metainfo"
+cp packaging/linux/skywave.appdata.xml "$PKG/usr/share/metainfo/skywave.appdata.xml"
 cp skywave/resources/skywave-256.png "$PKG/usr/share/icons/hicolor/256x256/apps/skywave.png"
 cp skywave/resources/skywave.png "$PKG/usr/share/icons/hicolor/512x512/apps/skywave.png"
 cp packaging/linux/60-skywave-rtl-sdr.rules "$PKG/usr/lib/udev/rules.d/"
