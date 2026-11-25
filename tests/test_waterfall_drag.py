@@ -1,3 +1,4 @@
+import time
 import sys, os, numpy as np
 os.environ["QT_QPA_PLATFORM"] = "offscreen"; sys.path.insert(0, '.')
 from PyQt6.QtWidgets import QApplication
@@ -14,6 +15,7 @@ def drag(p0, p1, button=Qt.MouseButton.LeftButton):
     QTest.mousePress(vp, button, Qt.KeyboardModifier.NoModifier, p0)
     for k in range(1, 11):
         QTest.mouseMove(vp, p0 + (p1 - p0) * k / 10); app.processEvents()
+        time.sleep(0.015)   # human pace: pyqtgraph ignores moves <10 ms apart
     QTest.mouseRelease(vp, button, Qt.KeyboardModifier.NoModifier, p1); app.processEvents()
 def ranges():
     return [tuple(round(x, 4) for x in r) for r in v.vb1.viewRange() + v.vb2.viewRange()]
