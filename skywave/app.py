@@ -1435,6 +1435,19 @@ class MainWindow(QMainWindow):
         f.addRow(hint)
         return w
 
+    @staticmethod
+    def _natural_buttons(page, min_w=120):
+        """Buttons at their natural width, left-aligned, instead of stretched across the panel."""
+        for b in page.findChildren(QPushButton):
+            if len(b.text()) <= 2:            # small icon buttons like "…" keep their size
+                continue
+            b.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+            b.setMinimumWidth(min(min_w, b.sizeHint().width() + 24))
+            par = b.parentWidget()
+            lay = par.layout() if par is not None else None
+            if lay is not None:
+                lay.setAlignment(b, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+
     def _build_radio_tab(self):
         w = QWidget()
         v = QVBoxLayout(w)
@@ -1538,8 +1551,11 @@ class MainWindow(QMainWindow):
         b2 = QPushButton("Reconnect / refresh list")
         b2.setToolTip("Use after plugging in or switching a headset")
         b2.clicked.connect(self._audio_refresh)
-        agl.addWidget(b1, 1, 0, 1, 2)
-        agl.addWidget(b2, 1, 2, 1, 2)
+        brow = QHBoxLayout()
+        brow.addWidget(b1)
+        brow.addWidget(b2)
+        brow.addStretch(1)
+        agl.addLayout(brow, 1, 0, 1, 4)
         self.audio_status = QLabel("")
         self.audio_status.setObjectName("dim")
         self.audio_status.setWordWrap(True)
@@ -1582,6 +1598,7 @@ class MainWindow(QMainWindow):
         logs.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(store.HOME)))
         ab.addWidget(about)
         ab.addWidget(logs)
+        ab.addStretch(1)
         v.addLayout(ab)
         tip = QLabel(
             "<b>Tips</b><br>• dump1090 and this app can't share one dongle — stop dump1090 first.<br>"
@@ -1595,6 +1612,7 @@ class MainWindow(QMainWindow):
         tip.setTextFormat(Qt.TextFormat.RichText)
         v.addWidget(tip)
         v.addStretch(1)
+        self._natural_buttons(w)
         return w
 
     # ---------------------------------------------------------------- settings
@@ -2920,7 +2938,7 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("Skywave SDR")
     app.setApplicationVersion(__version__)
-    app.setDesktopFileName("skywave")
+    app.setDesktopFileName("io.github.immortalvenm.skywave")   # matches the Linux .desktop file
     app.setWindowIcon(QIcon(os.path.join(RESOURCES, "skywave.png")))
     app.setStyle("Fusion")
     app.setStyleSheet(style())
