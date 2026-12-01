@@ -232,6 +232,9 @@ class Engine(QObject):
             if kind == "APRS / AX.25 (1200 baud)":
                 from .packet import AfskDecoder
                 v.decoder = AfskDecoder()
+            elif kind == "Weather alerts (SAME)":
+                from .same import SameDecoder
+                v.decoder = SameDecoder()
             else:
                 v.decoder = None
         self._do(fn)
@@ -276,7 +279,9 @@ class Engine(QObject):
         center = int(round(center))
         if self.source is None or not self.source.tunable:
             return
-        center = max(center, 24_000_000)
+        # below 24 MHz the dongle uses direct sampling (HF); keep the whole captured band
+        # above 0 Hz so nothing folds over
+        center = max(center, int(self.fs / 2) + 10_000)
         if center == self.center:
             return
         self.center = center

@@ -29,7 +29,7 @@ from .importers import import_any
 from .panels import AudioView, HistoryView
 from .scheduler import REPEATS, ScheduleEntry
 from .version import __version__
-from .bandplan import SCAN_PRESETS, band_at
+from .bandplan import BAND_SELECT, HF_BAND_NAMES, SCAN_PRESETS, band_at, select_band_at
 from .dsp import MODE_DEFAULTS, MODES, SAMPLE_RATES
 from .engine import Engine
 from .recorder import audio_filename, iq_filename
@@ -42,12 +42,17 @@ from .widgets import FreqDisplay, KHzSpin, Led, SignalMeter, TuneKnob, fmt_freq,
 SOURCES = ["Simulator", "RTL-SDR (USB)", "rtl_tcp (network)", "IQ file"]
 pg_color = QColor
 RESOURCES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "resources")
-DECODERS = ["None", "APRS / AX.25 (1200 baud)"]
+DECODERS = ["None", "APRS / AX.25 (1200 baud)", "Weather alerts (SAME)"]
+SAME_LOG = os.path.join(store.HOME, "weather_alerts.csv")
 log = logging.getLogger("skywave.app")
 STEPS = [10, 50, 100, 500, 1_000, 2_500, 5_000, 6_250, 8_330, 10_000, 12_500, 15_000, 25_000,
          50_000, 100_000, 200_000, 1_000_000]
 ACTIVITY_LOG = os.path.join(store.HOME, "activity.csv")
 VFO_COLORS = ["#ff5a5a", "#5cf2b0", "#ffb347", "#c792ea", "#4fa3ff", "#f78c6c", "#ffe68a", "#38d6c7"]
+
+
+MIN_FREQ = 100e3          # below 24 MHz the dongle switches to direct sampling (HF, e.g. RTL-SDR Blog V3)
+HF_LIMIT = 24e6
 
 
 @dataclass
@@ -372,6 +377,7 @@ class MainWindow(QMainWindow):
         self.ts_btn.clicked.connect(lambda: self.save_timeshift(30))
         r3.addWidget(self.ts_btn)
         root.addLayout(r3)
+        self._build_alert_banner(root)
 
         # --- main area
         split = QSplitter(Qt.Orientation.Horizontal)
@@ -382,7 +388,6 @@ class MainWindow(QMainWindow):
         self.view.vfoSelected.connect(self.select_vfo)
         self.view.vfoDragged.connect(self._vfo_dragged)
         self.view.bwDragged.connect(self._bw_dragged)
-        self._build_zoom_bar()
         self._zoom_sync_timer = QTimer(self, singleShot=True, interval=250, timeout=self._zoom_changed)
         self.view.vb1.sigXRangeChanged.connect(lambda *a: self._zoom_sync_timer.start())
         self._zoom_restored = False
@@ -403,6 +408,7 @@ class MainWindow(QMainWindow):
         self.main_tabs.setObjectName("main")
         self.main_tabs.addTab(self.vsplit, "Spectrum")
         self.main_tabs.addTab(self._build_map_page(), "APRS Map")
+        self._build_zoom_bar()
         split.addWidget(self.main_tabs)
         self.tabs = QTabWidget()
         self.tabs.setMinimumWidth(420)
@@ -872,8 +878,8 @@ class MainWindow(QMainWindow):
             self.scan_preset.addItem(p[0], p)
         self.scan_preset.currentIndexChanged.connect(self._scan_preset)
         sg.addWidget(self.scan_preset, 1, 0, 1, 4)
-        self.scan_start = QDoubleSpinBox(decimals=4, minimum=24, maximum=1766, suffix=" MHz", value=162.4)
-        self.scan_stop = QDoubleSpinBox(decimals=4, minimum=24, maximum=1766, suffix=" MHz", value=162.55)
+        self.scan_start = QDoubleSpinBox(decimals=4, minimum=0.1, maximum=1766, suffix=" MHz", value=162.4)
+        self.scan_stop = QDoubleSpinBox(decimals=4, minimum=0.1, maximum=1766, suffix=" MHz", value=162.55)
         self.scan_step = QDoubleSpinBox(decimals=3, minimum=0.1, maximum=1000, suffix=" kHz", value=25)
         self.scan_mode = QComboBox()
         self.scan_mode.addItems(MODES)
@@ -1321,7 +1327,8 @@ class MainWindow(QMainWindow):
     def _build_decode_tab(self):
         w = QWidget()
         v = QVBoxLayout(w)
-        hint = QLabel("Set a VFO's Decoder (toolbar) to APRS, e.g. on 144.390 MHz NFM. Add a second VFO to "
+        v.addWidget(self._build_alerts_group())
+        hint = QLabel("APRS: set a VFO's Decoder (toolbar) to APRS, e.g. on 144.390 MHz NFM. Add a second VFO to "
                       "decode in the background while you listen elsewhere.")
         hint.setWordWrap(True)
         hint.setObjectName("dim")
@@ -1355,6 +1362,107 @@ class MainWindow(QMainWindow):
         tip.setObjectName("dim")
         v.addWidget(tip)
         return w
+
+    # ---------------------------------------------------------------- weather alerts (SAME)
+    def _build_alerts_group(self):
+        g = QGroupBox("Weather alerts (NOAA Weather Radio / SAME)")
+        v = QVBoxLayout(g)
+        hint = QLabel("Tune a NOAA Weather channel (162.400–162.550 MHz, NFM) and set its Decoder to "
+                      "<b>Weather alerts (SAME)</b>. A second VFO can watch it while you listen elsewhere.")
+        hint.setWordWrap(True)
+        hint.setObjectName("dim")
+        v.addWidget(hint)
+        self.alert_table = QTableWidget(0, 5)
+        self.alert_table.setHorizontalHeaderLabels(["Received", "Alert", "Areas", "Until", "From"])
+        hh = self.alert_table.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.alert_table.verticalHeader().setVisible(False)
+        self.alert_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.alert_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.alert_table.setMinimumHeight(90)
+        v.addWidget(self.alert_table)
+        f = QFormLayout()
+        self.alert_counties = QLineEdit()
+        self.alert_counties.setPlaceholderText("blank = all areas")
+        self.alert_counties.setToolTip(
+            "Only pop up for alerts covering these counties: FIPS codes separated by commas.\n"
+            "Santa Barbara County, CA = 06083   San Luis Obispo County, CA = 06079\n"
+            "(Find yours by searching 'FIPS code' and your county.) Other alerts are still listed.")
+        f.addRow("My counties", self.alert_counties)
+        v.addLayout(f)
+        h = QHBoxLayout()
+        self.alert_tests = QCheckBox("Pop up for tests too")
+        self.alert_tests.setToolTip("Required Weekly / Monthly Tests are always listed; tick this to get the "
+                                    "banner for them as well (handy to check reception).")
+        h.addWidget(self.alert_tests)
+        self.alert_sound = QCheckBox("Beep")
+        self.alert_sound.setChecked(True)
+        h.addWidget(self.alert_sound)
+        h.addStretch(1)
+        clr = QPushButton("Clear list")
+        clr.clicked.connect(lambda: self.alert_table.setRowCount(0))
+        h.addWidget(clr)
+        v.addLayout(h)
+        return g
+
+    def _build_alert_banner(self, root):
+        from PyQt6.QtWidgets import QFrame
+        self.alert_banner = QFrame()
+        self.alert_banner.setObjectName("alertbanner")
+        h = QHBoxLayout(self.alert_banner)
+        h.setContentsMargins(10, 4, 6, 4)
+        self.alert_banner_lbl = QLabel()
+        self.alert_banner_lbl.setWordWrap(True)
+        self.alert_banner_lbl.setTextFormat(Qt.TextFormat.PlainText)   # text comes off the air
+        h.addWidget(self.alert_banner_lbl, 1)
+        b = QPushButton("Dismiss")
+        b.clicked.connect(self.alert_banner.hide)
+        h.addWidget(b)
+        self.alert_banner.hide()
+        root.addWidget(self.alert_banner)
+
+    def _on_same(self, vid, a):
+        if a.get("kind") == "end":
+            self.statusBar().showMessage("Weather alert: end of message", 5000)
+            return
+        local = lambda t: t.astimezone().strftime("%I:%M %p").lstrip("0")
+        areas = ", ".join(a["areas"])
+        wanted = [c for c in self.alert_counties.text().replace(";", ",").split(",") if c.strip()]
+        from .same import matches_counties
+        mine = matches_counties(a, wanted)
+        t = self.alert_table
+        t.insertRow(0)
+        vals = [time.strftime("%H:%M:%S"), a["event_name"] + (" (test)" if a["test"] else ""), areas,
+                local(a["expires"]), f"{a['station']} · {a['org_name']}"]
+        for c, val in enumerate(vals):
+            it = QTableWidgetItem(val)
+            it.setToolTip(a["raw"])
+            if not mine:
+                it.setForeground(QColor("#7a8b99"))
+            t.setItem(0, c, it)
+        if t.rowCount() > 500:
+            t.removeRow(t.rowCount() - 1)
+        try:
+            new = not os.path.exists(SAME_LOG)
+            with open(SAME_LOG, "a", encoding="utf-8") as fh:
+                if new:
+                    fh.write("received,event,event_name,areas,issued_utc,expires_utc,station,raw\n")
+                fh.write(",".join([time.strftime("%Y-%m-%d %H:%M:%S"), a["event"], a["event_name"],
+                                   '"' + areas + '"', a["issued"].isoformat(), a["expires"].isoformat(),
+                                   a["station"], '"' + a["raw"] + '"']) + "\n")
+        except OSError as e:
+            log.warning("could not write %s: %s", SAME_LOG, e)
+        msg = f"{a['event_name']} — {areas} — until {local(a['expires'])} ({a['station']})"
+        self.statusBar().showMessage("Weather alert: " + msg, 15000)
+        if mine and (not a["test"] or self.alert_tests.isChecked()):
+            self.alert_banner.setProperty("test", bool(a["test"]))
+            self.alert_banner.style().unpolish(self.alert_banner)
+            self.alert_banner.style().polish(self.alert_banner)
+            self.alert_banner_lbl.setText("⚠  " + msg.upper() if not a["test"] else "ℹ  " + msg)
+            self.alert_banner.show()
+            if self.alert_sound.isChecked():
+                QApplication.beep()
 
     def _build_display_tab(self):
         w = QWidget()
@@ -1483,6 +1591,12 @@ class MainWindow(QMainWindow):
         self.ppm = QSpinBox(minimum=-200, maximum=200, suffix=" ppm")
         self.ppm.valueChanged.connect(lambda p: self.engine.set_ppm(p))
         f.addRow("Freq correction", self.ppm)
+        self.bias_cb = QCheckBox("Bias tee (antenna power)")
+        self.bias_cb.setToolTip("Sends 4.5 V up the antenna cable to power an LNA or active antenna.\n"
+                                "Only for dongles that have one (e.g. RTL-SDR Blog V3). Leave it off\n"
+                                "with a normal antenna.")
+        self.bias_cb.clicked.connect(self._bias_clicked)
+        f.addRow(self.bias_cb)
         ap = QPushButton("Apply && restart source")
         ap.clicked.connect(self.restart_radio)
         f.addRow(ap)
@@ -1626,6 +1740,10 @@ class MainWindow(QMainWindow):
         i = self.rate_combo.findData(int(s["sample_rate"]))
         self.rate_combo.setCurrentIndex(i if i >= 0 else self.rate_combo.findData(2_400_000))
         self.ppm.setValue(int(s["ppm"]))
+        self.bias_cb.setChecked(bool(s.get("bias_tee", False)))
+        self.alert_counties.setText(s.get("alert_counties", ""))
+        self.alert_tests.setChecked(bool(s.get("alert_tests", False)))
+        self.alert_sound.setChecked(bool(s.get("alert_beep", True)))
         self.gain_auto.setChecked(s["gain"] is None)
         if s["gain"] is not None:
             self.gain_slider.setValue(min(range(len(R820T_GAINS)), key=lambda k: abs(R820T_GAINS[k] - s["gain"])))
@@ -1717,7 +1835,9 @@ class MainWindow(QMainWindow):
         s.update(
             source=self.src_combo.currentText(), device_index=self.dev_idx.value(),
             tcp_host=self.tcp_host.text().strip(), tcp_port=self.tcp_port.value(), iq_file=self.iq_path.text(),
-            sample_rate=self.rate_combo.currentData(), ppm=self.ppm.value(),
+            sample_rate=self.rate_combo.currentData(), ppm=self.ppm.value(), bias_tee=self.bias_cb.isChecked(),
+            alert_counties=self.alert_counties.text(), alert_tests=self.alert_tests.isChecked(),
+            alert_beep=self.alert_sound.isChecked(),
             gain=None if self.gain_auto.isChecked() else R820T_GAINS[self.gain_slider.value()],
             vfo=self._first().freq, mode=self._first().mode, bw=self._first().bw, step=self.step,
             volume=self.vol_slider.value(), squelch=self._first().squelch, fft_size=self.fft_combo.currentData(),
@@ -1794,6 +1914,7 @@ class MainWindow(QMainWindow):
                 self.engine.fs = self.rate_combo.currentData()
             src.gain = None if self.gain_auto.isChecked() else R820T_GAINS[self.gain_slider.value()]
             src.ppm = self.ppm.value()
+            src.bias_tee = self.bias_cb.isChecked()
             self.engine.vfo = self.vfo
             self.engine.start(src)
         except Exception as e:
@@ -1899,6 +2020,22 @@ class MainWindow(QMainWindow):
             w.setEnabled(on)
         self._update_rate_hint()
 
+    def _bias_clicked(self, on):
+        if on and QMessageBox.warning(
+                self, "Turn on the bias tee?",
+                "The bias tee sends <b>4.5 V</b> up the antenna cable to power an LNA or active antenna.<br><br>"
+                "Only turn it on if one is connected. With an ordinary antenna it does nothing useful, and "
+                "an antenna or adapter that is a DC short (for example some loop or folded-dipole designs) "
+                "could overload the dongle's bias-tee circuit.<br><br>"
+                "Dongles without a bias tee (such as the Nooelec NESDR Mini) simply ignore this setting.",
+                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel) != QMessageBox.StandardButton.Ok:
+            self.bias_cb.setChecked(False)
+            return
+        if self.engine.running and self.engine.source is not None:
+            self.engine.source.set_bias_tee(on)
+        self.statusBar().showMessage("Bias tee ON — antenna power supplied" if on else "Bias tee off", 4000)
+
     def _update_rate_hint(self):
         if not hasattr(self, "rate_hint"):
             return
@@ -1913,7 +2050,7 @@ class MainWindow(QMainWindow):
 
     # ================================================================ tuning
     def tune(self, f, from_scanner=False):
-        f = float(max(24e6, min(f, 1_766e6)))
+        f = float(max(MIN_FREQ, min(f, 1_766e6)))
         if not from_scanner and self.scanner.active:
             self._scan_toggle(False)
         self.vfo = f
@@ -1929,9 +2066,10 @@ class MainWindow(QMainWindow):
 
     # ---------------------------------------------------------------- zoom
     def _build_zoom_bar(self):
-        """Small zoom bar floating in the top-right corner of the spectrum."""
+        """Zoom (and Band) controls in the right-hand corner of the Spectrum / APRS Map tab row,
+        where they never cover the spectrum, the station name or the song title."""
         from PyQt6.QtWidgets import QFrame
-        bar = QFrame(self.view)
+        bar = QFrame()
         bar.setObjectName("zoombar")
         h = QHBoxLayout(bar)
         h.setContentsMargins(4, 2, 4, 2)
@@ -1953,23 +2091,30 @@ class MainWindow(QMainWindow):
             b.setFixedSize(24, 22)
         lab = QLabel("Zoom")
         lab.setObjectName("dim")
+        blab = QLabel("Band")
+        blab.setObjectName("dim")
+        self.band_combo = QComboBox()
+        self.band_combo.setToolTip("Jump to a band. Each band remembers the frequency, mode, bandwidth\n"
+                                   "and step you last used there.\n"
+                                   "HF bands (below 24 MHz) need a dongle with direct sampling, such as the\n"
+                                   "RTL-SDR Blog V3, and an HF antenna (long wire).")
+        self.band_combo.addItem("—", None)
+        hf_done = False
+        for b in BAND_SELECT:
+            if not hf_done and b[0] not in HF_BAND_NAMES:
+                self.band_combo.insertSeparator(self.band_combo.count())
+                hf_done = True
+            self.band_combo.addItem(b[0] + (" (HF)" if b[0] in HF_BAND_NAMES else ""), b[0])
+        self.band_combo.activated.connect(lambda i: self.select_band(self.band_combo.itemData(i)))
+        for x in (blab, self.band_combo):
+            h.addWidget(x)
+        h.addSpacing(12)
         for x in (lab, zout, self.zoom_combo, zin):
             h.addWidget(x)
         self.zoom_bar = bar
-        self.view.installEventFilter(self)
-        QTimer.singleShot(0, self._place_zoom_bar)
-
-    def _place_zoom_bar(self):
-        b = self.zoom_bar
-        b.adjustSize()
-        b.move(max(0, self.view.width() - b.width() - 14), 6)
-        b.raise_()
-
-    def eventFilter(self, obj, ev):
-        from PyQt6.QtCore import QEvent
-        if obj is getattr(self, "view", None) and ev.type() in (QEvent.Type.Resize, QEvent.Type.Show):
-            self._place_zoom_bar()
-        return super().eventFilter(obj, ev)
+        self.main_tabs.setCornerWidget(bar, Qt.Corner.TopRightCorner)
+        # only meaningful on the Spectrum page
+        self.main_tabs.currentChanged.connect(lambda i: bar.setVisible(i == 0))
 
     def _zoom_preset(self, span):
         if not span:
@@ -2069,6 +2214,42 @@ class MainWindow(QMainWindow):
         self._update_knob_captions()
         self.step_combo.blockSignals(False)
 
+    # ---------------------------------------------------------------- band selector
+    def select_band(self, name):
+        """Go to a band: last frequency/mode/bandwidth/step used there, or its defaults."""
+        b = next((x for x in BAND_SELECT if x[0] == name), None)
+        if b is None:
+            return
+        _, lo, hi, f0, mode, bw, step = b
+        mem = self.s.get("band_memory", {}).get(name) or {}
+        f = float(mem.get("freq", f0))
+        if not lo <= f <= hi:
+            f = f0
+        mode = mem.get("mode", mode)
+        if mode not in MODE_DEFAULTS:
+            mode = b[4]
+        self.tune(f)
+        self.bw[mode] = float(mem.get("bw", bw))
+        self.step[mode] = int(mem.get("step", step))
+        self.set_mode(mode)
+        self.statusBar().showMessage(
+            f"{name}: {f/1e6:.4f} MHz {mode}" + ("  — HF needs a direct-sampling dongle (e.g. RTL-SDR Blog V3) "
+                                                 "and an HF antenna" if hi <= HF_LIMIT else ""), 5000)
+
+    def _track_band(self):
+        """Remember where you are in the current band, and show that band in the selector."""
+        if not hasattr(self, "band_combo"):
+            return
+        b = select_band_at(self.vfo)
+        if b is not None:
+            self.s.setdefault("band_memory", {})[b[0]] = dict(
+                freq=self.vfo, mode=self.mode, bw=self.bw[self.mode], step=int(self.step[self.mode]))
+        i = self.band_combo.findData(b[0]) if b else 0
+        if i != self.band_combo.currentIndex():
+            self.band_combo.blockSignals(True)
+            self.band_combo.setCurrentIndex(max(i, 0))
+            self.band_combo.blockSignals(False)
+
     def _bw_changed(self, v):
         self.bw[self.mode] = v * 1e3
         self.engine.set_demod(bw=v * 1e3)
@@ -2077,10 +2258,12 @@ class MainWindow(QMainWindow):
     def _step_changed(self):
         self.step[self.mode] = int(self.step_combo.currentData())
         self._update_knob_captions()
+        self._track_band()
 
     def _update_tuning_ui(self):
         self.freq_disp.setValue(self.vfo)
         self.view.keep_visible(self.vfo)
+        self._track_band()
         for b in self.mode_group.buttons():
             b.setChecked(b.text() == self.mode)
         self.view.set_vfos([dict(id=vu.id, freq=vu.freq, mode=vu.mode, bw=vu.bw[vu.mode],
@@ -2321,6 +2504,16 @@ class MainWindow(QMainWindow):
         self.scan_mode.setCurrentText(mode)
         self.scan_bw.setValue(bw / 1e3)
         self.scan_range_rb.setChecked(True)
+        if self.scanner.active:
+            # switch straight to the new range: no need to Stop first
+            self._scan_toggle(False)
+            self._scan_toggle(True)
+        else:
+            # go there now, so you can listen before you start scanning
+            self.tune(a)
+            self.bw[mode] = bw
+            self.step[mode] = int(st)
+            self.set_mode(mode)
 
     def _scan_channels(self):
         if self.scan_range_rb.isChecked():
@@ -2506,6 +2699,8 @@ class MainWindow(QMainWindow):
 
     # ================================================================ decoders
     def _on_packet(self, vid, pkt):
+        if pkt.get("type") == "same":
+            return self._on_same(vid, pkt)
         self.packets.insert(0, pkt)
         t = self.pkt_table
         t.insertRow(0)
@@ -2861,7 +3056,10 @@ QPushButton { background: #18222b; border: 1px solid #2a3a46; border-radius: 5px
 QPushButton:hover { border-color: #3f5a6c; }
 QPushButton:checked { background: #1d4a3a; border-color: #2f8f6a; color: #eafff5; }
 QPushButton#mode { padding: 5px 1px; }
-QFrame#zoombar { background: rgba(12, 22, 32, 215); border: 1px solid #2c4456; border-radius: 5px; }
+QFrame#zoombar { background: transparent; border: none; }
+QFrame#alertbanner { background: #7a1010; border: 1px solid #ff5a5a; border-radius: 4px; }
+QFrame#alertbanner[test="true"] { background: #11425e; border-color: #3b9bd1; }
+QFrame#alertbanner QLabel { color: #ffffff; font-weight: bold; }
 QFrame#zoombar QPushButton { padding: 0px; font-weight: bold; }
 QPushButton#fav { font-size: 15pt; padding: 0px; color: #8aa2b4; }
 QPushButton#fav:checked { color: #ffcc33; background: #2a2a12; border-color: #8a7a22; }

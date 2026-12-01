@@ -20,6 +20,9 @@ A desktop receiver for RTL-SDR dongles (built for the Nooelec NESDR Mini / R820T
 
 **Finding signals**
 - **Parallel scanner**: it checks every channel in the 2.4 MHz window at once, so a full 118–137 MHz airband sweep takes about 2.5 s. It has presets, lockouts, hold, an activity log, and optional per-hit recordings.
+- **Band selector** (Spectrum tab row) with per-band memory, including HF bands.
+- **HF (100 kHz–24 MHz)** on dongles with direct sampling such as the RTL-SDR Blog V3: switched automatically below 24 MHz. **Bias tee** switch for LNAs (Radio tab).
+- **Weather alerts (SAME)**: decode NOAA Weather Radio alerts; banner + list + log, filtered to your counties.
 - **★ Favorites**: one click (or Ctrl+Shift+D) adds the current frequency; *★ Favorites only* filters the list.
 - Bookmarks with groups and search; they remember the squelch and tone squelch. You can import from **SDR#** (`frequencies.xml`), **Gqrx** (`bookmarks.csv`), **SDR++** (`frequency_manager_config.json`) or CSV.
 
@@ -52,13 +55,13 @@ A desktop receiver for RTL-SDR dongles (built for the Nooelec NESDR Mini / R820T
 
 ### Ubuntu / Debian — .deb
 ```bash
-sudo apt install ./skywave-sdr_1.6.0-1_amd64.deb
+sudo apt install ./skywave-sdr_1.7.0-1_amd64.deb
 ```
 This installs the app to `/opt/skywave-sdr`, adds a menu entry and the `skywave` command, adds a **udev rule** so you don't need root to use the dongle, and blacklists the DVB-T TV driver.
 
 ### Any Linux — AppImage
 ```bash
-chmod +x SkywaveSDR-1.6.0-x86_64.AppImage && ./SkywaveSDR-1.6.0-x86_64.AppImage
+chmod +x SkywaveSDR-1.7.0-x86_64.AppImage && ./SkywaveSDR-1.7.0-x86_64.AppImage
 ```
 An AppImage can't install udev rules. Either install the `rtl-sdr` package (it ships them) or use the .deb.
 
