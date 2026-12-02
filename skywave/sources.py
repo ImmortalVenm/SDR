@@ -8,6 +8,7 @@ import os
 import queue
 import re
 import socket
+import logging
 import struct
 import sys
 import threading
@@ -27,6 +28,10 @@ def u8_to_iq(buf: bytes) -> np.ndarray:
     a = _LUT[np.frombuffer(buf, dtype=np.uint8)]
     return (a[0::2] + 1j * a[1::2]).astype(np.complex64)
 
+
+
+log = logging.getLogger(__name__)
+HF_LIMIT = 24e6           # below this the RTL tuner can't go: use direct sampling (HF)
 
 class SourceWarning(Exception):
     """Something the user should know about, but the radio keeps running (e.g. reconnecting)."""
@@ -80,6 +85,8 @@ class Source:
         self.center_freq = 100_000_000
         self.gain = None  # None = auto
         self.ppm = 0
+        self.bias_tee = False
+        self.direct_sampling = 0
         self.q = queue.Queue(maxsize=96)
         self.dropped = 0
 
@@ -107,6 +114,10 @@ class Source:
 
     def set_ppm(self, ppm):
         self.ppm = int(ppm)
+
+    def set_bias_tee(self, on):
+        """Power for an LNA / active antenna on the antenna socket (where the hardware has it)."""
+        self.bias_tee = bool(on)
 
     def gains(self):
         return R820T_GAINS
@@ -150,6 +161,21 @@ class RtlSdrSource(Source):
         self.sdr = None
         self._thread = None
         self._lock = threading.Lock()
+        self.direct_sampling = 0       # 0 = normal tuner, 2 = Q-branch direct sampling (HF)
+
+    def _set_direct_sampling_for(self, f):
+        """Below 24 MHz the R820T/R860 tuner can't go; dongles with an HF input on the Q branch
+        (RTL-SDR Blog V3) are switched to direct sampling there, and back above 24 MHz."""
+        want = 2 if f < HF_LIMIT else 0
+        if want == self.direct_sampling:
+            return
+        try:
+            self.sdr.set_direct_sampling(want)
+            self.direct_sampling = want
+            if want == 0:
+                self._apply_gain()          # the tuner was idle while direct sampling
+        except Exception as e:
+            log.warning("direct sampling %s failed: %s", want, e)
 
     def open(self):
         try:
@@ -164,6 +190,7 @@ class RtlSdrSource(Source):
         try:
             self.sdr = RtlSdr(device_index=self.device_index)
             self.sdr.sample_rate = self.sample_rate
+            self._set_direct_sampling_for(self.center_freq)
             self.sdr.center_freq = self.center_freq
             self._apply_gain()
             if self.ppm:
@@ -174,8 +201,8 @@ class RtlSdrSource(Source):
             if self.bias_tee:
                 try:
                     self.sdr.set_bias_tee(True)
-                except Exception:
-                    pass
+                except Exception as e:
+                    log.warning("bias tee on failed: %s", e)
         except Exception as e:
             if self.sdr is not None:
                 try:
@@ -211,6 +238,7 @@ class RtlSdrSource(Source):
         super().set_center_freq(f)
         if self.sdr is not None:
             with self._lock:
+                self._set_direct_sampling_for(f)
                 self.sdr.center_freq = int(f)
 
     def set_sample_rate(self, fs):
@@ -218,6 +246,15 @@ class RtlSdrSource(Source):
         if self.sdr is not None:
             with self._lock:
                 self.sdr.sample_rate = int(fs)
+
+    def set_bias_tee(self, on):
+        super().set_bias_tee(on)
+        if self.sdr is not None:
+            with self._lock:
+                try:
+                    self.sdr.set_bias_tee(bool(on))
+                except Exception as e:
+                    log.warning("bias tee %s failed: %s", on, e)
 
     def _apply_gain(self):
         if self.sdr is None:
@@ -265,6 +302,7 @@ class RtlTcpSource(Source):
     retune_settle_s = 0.25     # socket + server buffers still hold old-frequency samples
 
     CMD_FREQ, CMD_RATE, CMD_GAIN_MODE, CMD_GAIN, CMD_PPM, CMD_AGC = 1, 2, 3, 4, 5, 8
+    CMD_DIRECT_SAMPLING, CMD_BIAS_TEE = 9, 14
     MAX_BACKLOG_S = 0.5
     RECV_TIMEOUT_S = 4.0
     RECONNECT_FOR_S = 60.0
@@ -306,6 +344,10 @@ class RtlTcpSource(Source):
             raise SourceError("Server did not answer with an rtl_tcp header")
         self.tuner, _ngains = struct.unpack(">II", hdr[4:12])
         self._cmd(self.CMD_RATE, self.sample_rate)
+        self.direct_sampling = 2 if self.center_freq < HF_LIMIT else 0
+        self._cmd(self.CMD_DIRECT_SAMPLING, self.direct_sampling)
+        if self.bias_tee:
+            self._cmd(self.CMD_BIAS_TEE, 1)
         self._cmd(self.CMD_FREQ, self.center_freq)
         self._send_gain()
         if self.ppm:
@@ -421,7 +463,15 @@ class RtlTcpSource(Source):
 
     def set_center_freq(self, f):
         super().set_center_freq(f)
+        want = 2 if f < HF_LIMIT else 0          # HF via direct sampling on the remote dongle
+        if want != getattr(self, "direct_sampling", 0):
+            self.direct_sampling = want
+            self._cmd(self.CMD_DIRECT_SAMPLING, want)
         self._cmd(self.CMD_FREQ, f)
+
+    def set_bias_tee(self, on):
+        super().set_bias_tee(on)
+        self._cmd(self.CMD_BIAS_TEE, 1 if on else 0)
 
     def set_sample_rate(self, fs):
         super().set_sample_rate(fs)

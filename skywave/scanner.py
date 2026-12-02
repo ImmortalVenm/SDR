@@ -178,7 +178,32 @@ class Scanner:
         if self.state == "hold":
             self._continue_up(time.monotonic())   # next channel up, like a scanner's Skip
         else:
-            self._next_window()
+            self._step_to_next_channel()
+
+    def _step_to_next_channel(self):
+        """Skip with nothing playing: go to the next channel above the one you're on (wrapping
+        to the bottom of the list), then carry on scanning from there."""
+        if not self.windows:
+            return
+        cur = getattr(self, "_tuned_f", None)
+        order = [(w_i, c_i, ch) for w_i, w in enumerate(self.windows) for c_i, ch in enumerate(w.channels)
+                 if round(ch.freq) not in self.lockouts]
+        if not order:
+            return
+        nxt = next((x for x in order if cur is None or x[2].freq > cur + 1), order[0])
+        w_i, c_i, ch = nxt
+        self.wi = w_i
+        w = self.windows[w_i]
+        self._target_center = w.center
+        self._last_idx = c_i
+        self.state = "search"
+        self._t_search = time.monotonic()
+        self._tune(ch.freq, ch.mode, ch.bw, w.center)
+        self._status(f"Skipped to {ch.freq/1e6:.4f} MHz {ch.label}".rstrip() + "  ·  scanning on from here")
+
+    def _tune(self, f, mode, bw, center):
+        self._tuned_f = f
+        self.tune_cb(f, mode, bw, center)
 
     def _continue_up(self, now):
         """After a stop: keep searching the channels above it in this window; the window is
@@ -210,7 +235,7 @@ class Scanner:
         self.state = "settle"
         self._t_search = time.monotonic()
         first = w.channels[0]
-        self.tune_cb(first.freq, first.mode, first.bw, w.center)
+        self._tune(first.freq, first.mode, first.bw, w.center)
         lo = w.channels[0].freq / 1e6
         hi = w.channels[-1].freq / 1e6
         self._status(f"Scanning {lo:.4f}–{hi:.4f} MHz  ·  window {self.wi + 1}/{len(self.windows)}  ·  sweep {self.sweeps}")
@@ -218,7 +243,7 @@ class Scanner:
     def _start_hit(self, ch, snr):
         self.cur = ch
         self.hit = Hit(start=time.time(), freq=ch.freq, mode=ch.mode, label=ch.label, peak_snr=snr)
-        self.tune_cb(ch.freq, ch.mode, ch.bw, None)
+        self._tune(ch.freq, ch.mode, ch.bw, None)
         if self.on_hit_start:
             self.on_hit_start(self.hit)
         self._status(f"Signal  {ch.freq/1e6:.4f} MHz  {ch.label}  ({snr:.0f} dB)")

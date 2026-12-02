@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.7.0 — 2026-11-30
+**Added**
+- **HF reception** for dongles with direct sampling, such as the **RTL-SDR Blog V3**. Below 24 MHz Skywave switches the dongle to direct sampling (Q branch) automatically and back above 24 MHz, over USB and rtl_tcp alike. You can now tune down to 100 kHz. You need an HF antenna (long wire); the V3's dipole is for VHF/UHF.
+- **Bias tee** setting (Radio tab) to power an LNA or active antenna. It's off by default and asks for confirmation; dongles without a bias tee ignore it.
+- **Band selector** in the Spectrum tab row. It covers AM broadcast, 80/40/20/10 m, 49/31/25 m shortwave, WWV, CB, FM, Airband, 2 m, Marine, NOAA, 70 cm and FRS/GMRS. Each band remembers your last frequency, mode, bandwidth and step, and the selector follows you as you tune.
+- **HF band plan:** labels and automatic mode (LSB below 10 MHz, USB above, AM for broadcast) for the US amateur bands and the shortwave broadcast bands. New scan presets: CB, AM broadcast and 31 m shortwave.
+- **Weather alerts (SAME):** decodes NOAA Weather Radio alert headers.
+  - How to use it: set a VFO's Decoder to *Weather alerts (SAME)*.
+  - What it shows: a red banner (blue for tests), a list in the Decode tab, and a log in `weather_alerts.csv`.
+  - Filtering: a *My counties* setting (FIPS codes, e.g. 06083 Santa Barbara, 06079 San Luis Obispo) limits the banner to your area; other alerts are still listed.
+  - Accuracy: the three copies of each header are merged by majority vote, and the bit clock is tracked.
+
+**Changed**
+- **Zoom controls** moved from the spectrum's corner up to the Spectrum / APRS Map tab row, so they no longer cover the station name and song title. Long RadioText is shortened with "…".
+- **Scan presets** tune the radio as soon as you pick one. Picking a different preset while scanning switches the scan straight to that range, with no Stop needed.
+- **Skip** with no signal goes to the next channel on the list, wrapping round, and scanning carries on from there.
+
+
 ## 1.6.0 — 2026-11-25
 Fixes for everything found in testing 1.5.0, plus the requested features.
 

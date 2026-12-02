@@ -299,7 +299,9 @@ class SpectrumView(QWidget):
             self.rds_text.setText("")
             return
         head = " · ".join(x for x in (info.get("call"), info.get("ps"), info.get("pty")) if x)
-        rt = info.get("rt") or ""
+        rt = " ".join((info.get("rt") or "").split())       # tidy RadioText's padding spaces
+        if len(rt) > 64:                                   # keep long song titles from sprawling
+            rt = rt[:63].rstrip() + "…"
         self.rds_text.setText(head + ("\n" + rt if rt else ""))
         (v0, v1), _ = self.vb1.viewRange()
         self.rds_text.setPos(v1, self.db_max - (self.db_max - self.db_min) * 0.12)
