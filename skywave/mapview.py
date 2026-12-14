@@ -204,6 +204,9 @@ class TileMap(QWidget):
         pm = QPixmap()
         if not pm.loadFromData(data):
             self.failed[key] = time.time()
+            self.tile_errors += 1
+            self.last_error = "the map server sent something that isn't a picture"
+            self.update()
             return
         self.tiles_ok += 1
         self._store(key, pm)
@@ -486,7 +489,7 @@ class TileMap(QWidget):
                 status.append(f"{d:.1f} mi {compass(b)}")
         status.append(f"zoom {self.zoom}")
         if missing and self.tile_errors and not self.tiles_ok:
-            status.append("map tiles offline — grid only")
+            status.append("map background not loading — grid only")
         elif self.pending:
             status.append(f"loading {len(self.pending)} tiles…")
         txt = "  ·  ".join(status)
@@ -495,6 +498,32 @@ class TileMap(QWidget):
         p.fillRect(r, QColor(8, 14, 20, 200))
         p.setPen(QColor("#c9d6df"))
         p.drawText(r, Qt.AlignmentFlag.AlignCenter, txt)
+        # plain-English help in the middle when the map has nothing to show yet
+        lines = []
+        if not self.stations:
+            lines += ["No APRS stations heard yet.",
+                      "Stations appear here as Skywave decodes them: tune 144.390 MHz (US), NFM,",
+                      "and set Decoder to “APRS / AX.25 (1200 baud)”. The Decode tab lists them too."]
+        if missing and self.tile_errors and not self.tiles_ok:
+            why = getattr(self, "last_error", "") or "no reply"
+            lines += ["" if lines else None,
+                      "The street map can't be downloaded (" + why[:90] + ").",
+                      "Check the internet connection or firewall. Stations still show on the grid."]
+        lines = [x for x in lines if x is not None]
+        if lines:
+            f2 = QFont(self.font().family(), 10)
+            p.setFont(f2)
+            fm2 = QFontMetrics(f2)
+            lh = fm2.height() + 2
+            bw = max(fm2.horizontalAdvance(x) for x in lines) + 28
+            bh = lh * len(lines) + 16
+            box = QRectF((self.width() - bw) / 2, (self.height() - bh) / 2, bw, bh)
+            p.fillRect(box, QColor(8, 14, 20, 215))
+            p.setPen(QPen(QColor("#3b9bd1"), 1))
+            p.drawRect(box)
+            p.setPen(QColor("#e6eef4"))
+            for i, x in enumerate(lines):
+                p.drawText(QRectF(box.left(), box.top() + 8 + i * lh, bw, lh), Qt.AlignmentFlag.AlignCenter, x)
 
     # ------------------------------------------------------------------ input
     def _hit(self, sx, sy):

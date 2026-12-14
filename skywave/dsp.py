@@ -198,6 +198,9 @@ class Receiver:
         self.anf = False
         self.tone_sql = None           # CTCSS tone squelch (Hz) or None
         self.ctcss_tone = None         # detected tone
+        self.tap = None                # "if" / "mpx": keep the latest IF or FM-MPX block for the zoom view
+        self.tap_buf = None
+        self.tap_rate = 0
         self.last_raw = np.zeros(0, np.float32)  # demodulated mono audio before NR/squelch (for decoders)
         from .audioproc import AudioProcessor, CtcssDetector
         self.aproc = AudioProcessor()
@@ -325,9 +328,15 @@ class Receiver:
                 self._rds_off = self.offset
             self.level_db = power_db(x)
             mpx = self.disc(x) * np.float32(self.mpx_scale)
+            if self.tap == "if":
+                self.tap_buf, self.tap_rate = x, IF_RATE
+            elif self.tap == "mpx":
+                self.tap_buf, self.tap_rate = mpx, IF_RATE
             audio = self._wfm(mpx)
         else:
             x = self.dec2(x)
+            if self.tap == "if":            # before the channel filter, so the filter edges show
+                self.tap_buf, self.tap_rate = x, AUDIO_RATE
             x = self.chan(x)
             self.level_db = power_db(x)
             m = self.mode

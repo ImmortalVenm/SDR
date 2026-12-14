@@ -131,6 +131,10 @@ class SpectrumView(QWidget):
         self.db_min, self.db_max = -110.0, -20.0
         self.wf_auto = True
         self.wf_levels = (-110.0, -40.0)
+        self.wf_contrast = 50          # 0 = soft … 100 = only strong signals stand out
+        self.style = "fill"            # line / fill / gradient / solid
+        self.peak_marks = False
+        self._pm_items = []
         self.center = None
         self.fs = None
         self.n = None
@@ -162,7 +166,85 @@ class SpectrumView(QWidget):
         self.db_min, self.db_max = float(lo), float(hi)
         self.p1.setYRange(self.db_min, self.db_max, padding=0)
         self.curve.setFillLevel(self.db_min - 50)
+        self._apply_style()
         self._overlay_timer.start()
+
+    STYLES = [("Line + light fill", "fill"), ("Line only", "line"), ("Gradient fill", "gradient"),
+              ("Solid fill", "solid")]
+
+    def set_style(self, style):
+        self.style = style if style in dict((b, a) for a, b in self.STYLES) else "fill"
+        self._apply_style()
+
+    def _apply_style(self):
+        from PyQt6.QtGui import QBrush, QColor, QLinearGradient
+        st = getattr(self, "style", "fill")
+        c = self.curve
+        if st == "line":
+            c.setFillLevel(None)
+            c.setBrush(None)
+            return
+        c.setFillLevel(self.db_min - 50)
+        if st == "gradient":
+            # in data coordinates: dark blue at the floor, warm at the top of the scale
+            g = QLinearGradient(0, self.db_min, 0, self.db_max)
+            g.setColorAt(0.0, QColor(30, 80, 160, 40))
+            g.setColorAt(0.5, QColor(60, 190, 220, 120))
+            g.setColorAt(1.0, QColor(255, 200, 90, 200))
+            c.setBrush(QBrush(g))
+        elif st == "solid":
+            c.setBrush(pg.mkBrush(70, 150, 215, 150))
+        else:
+            c.setBrush(pg.mkBrush(80, 170, 230, 45))
+
+    def set_wf_contrast(self, v):
+        self.wf_contrast = int(v)
+
+    def set_peak_marks(self, on):
+        self.peak_marks = bool(on)
+        if not on:
+            for dot, txt in self._pm_items:
+                dot.setVisible(False)
+                txt.setVisible(False)
+
+    def _update_peak_marks(self, db, noise_db):
+        """Small markers on the strongest signals in view (up to 6), with their frequency."""
+        if not self._pm_items:
+            for _ in range(6):
+                dot = pg.ScatterPlotItem(size=9, pen=pg.mkPen("#ffcc66", width=1.5), brush=None, symbol="o")
+                txt = _cached_text("", color="#ffd98a", anchor=(0.5, 1.15))
+                for it in (dot, txt):
+                    it.setZValue(35)
+                    self.p1.addItem(it, ignoreBounds=True)
+                self._pm_items.append((dot, txt))
+        (v0, v1), _ = self.vb1.viewRange()
+        f = self.freqs
+        i0, i1 = np.searchsorted(f, v0), np.searchsorted(f, v1)
+        found = []
+        if i1 - i0 > 8:
+            seg = db[i0:i1]
+            cols = min(600, len(seg))
+            k = len(seg) // cols
+            pooled = seg[:k * cols].reshape(cols, k).max(axis=1)
+            arg = seg[:k * cols].reshape(cols, k).argmax(axis=1) + np.arange(cols) * k + i0
+            thr = noise_db + 10
+            gap = max(3, cols // 15)            # keep markers apart (one per signal, not per wiggle)
+            for j in np.argsort(pooled)[::-1]:
+                if pooled[j] < thr or len(found) >= len(self._pm_items):
+                    break
+                if all(abs(j - q) > gap for q, _ in found):
+                    found.append((j, arg[j]))
+        for n, (dot, txt) in enumerate(self._pm_items):
+            if n < len(found):
+                i = found[n][1]
+                dot.setData([f[i]], [db[i]])
+                txt.setText(f"{f[i]:.4f}")
+                txt.setPos(f[i], db[i])
+                dot.setVisible(True)
+                txt.setVisible(True)
+            else:
+                dot.setVisible(False)
+                txt.setVisible(False)
 
     def set_peak_hold(self, on):
         self.peak_hold = on
@@ -339,6 +421,8 @@ class SpectrumView(QWidget):
             self.peak_curve.setData(self.freqs, self._peak)
         noise_db = 10 * np.log10(fr["noise_bin"])
         self.noise_line.setValue(noise_db)
+        if self.peak_marks:
+            self._update_peak_marks(db, noise_db)
         # waterfall
         row = _pool_max(db, WF_COLS)
         if len(row) != self.wf.shape[1]:
@@ -347,11 +431,15 @@ class SpectrumView(QWidget):
         self.row_t[1:] = self.row_t[:-1]
         self.row_t[0] = time.time()
         self._update_time_marks()
+        c = self.wf_contrast
         if self.wf_auto:
             lo = noise_db - 4
-            hi = noise_db + 50
+            hi = noise_db + 80 - 0.6 * c          # contrast 50 -> noise + 50 dB, as before
             a, b = self.wf_levels
             self.wf_levels = (a + 0.1 * (lo - a), b + 0.1 * (hi - b))
+        else:   # follow the spectrum's scale; contrast squeezes the top
+            span = self.db_max - self.db_min
+            self.wf_levels = (self.db_min, self.db_min + max(10.0, span * (1.0 - 0.007 * c)))
         self.img.setImage(self.wf, autoLevels=False, levels=self.wf_levels)
         self.img.setRect(QRectF((center - fs / 2) / 1e6, 0, fs / 1e6, WF_ROWS))
 

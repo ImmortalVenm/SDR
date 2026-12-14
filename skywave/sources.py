@@ -544,6 +544,9 @@ class IQFileSource(_Paced):
         super().__init__()
         self.path = path
         self.loop = loop
+        if is_audio_recording(path):
+            raise SourceError("This is an audio recording, not an IQ recording, so it can't be tuned.\n"
+                              "Play it from the Record tab (▶ Play) or in your media player.")
         from scipy.io import wavfile
         fs, data = wavfile.read(path, mmap=True)
         if data.ndim != 2 or data.shape[1] != 2:
@@ -577,6 +580,25 @@ class IQFileSource(_Paced):
         self.pos += n
         d = (d - self._off) * self._scale
         return (d[:, 0] + 1j * d[:, 1]).astype(np.complex64)
+
+
+_AUDIO_NAME = re.compile(r"^(AUDIO|SCAN|REPLAY)_\d+(\.\d+)?MHz_(WFM|NFM|AM|USB|LSB|CW)_", re.I)
+
+
+def is_audio_recording(path):
+    """True for Skywave's own audio recordings (AUDIO_/SCAN_/REPLAY_…MHz_<mode>_…wav).
+    They are 2-channel WAVs too, but stereo sound, not I/Q."""
+    return bool(_AUDIO_NAME.match(os.path.basename(path)))
+
+
+def wav_info(path):
+    """(sample rate, channels) of a WAV file, or None if it can't be read."""
+    try:
+        from scipy.io import wavfile
+        fs, data = wavfile.read(path, mmap=True)
+        return int(fs), (1 if data.ndim == 1 else data.shape[1])
+    except Exception:
+        return None
 
 
 def guess_center_from_name(path):

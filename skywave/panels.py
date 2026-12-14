@@ -7,7 +7,7 @@ import time
 
 import numpy as np
 import pyqtgraph as pg
-from PyQt6.QtCore import QRectF, Qt
+from PyQt6.QtCore import QRectF, Qt, pyqtSignal
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QComboBox, QVBoxLayout, QWidget
 
 from .dsp import AUDIO_RATE
@@ -23,15 +23,35 @@ def _style(p):
 
 
 class AudioView(QWidget):
+    """Zoom view under the spectrum (like SDR#'s Zoom FFT). Three views:
+      Audio   – spectrum of the sound you hear (0–6 kHz, or 0–16 kHz for WFM)
+      Channel – close-up of the tuned channel before the channel filter, with the filter edges
+      FM MPX  – WFM only: the FM baseband with the 19 kHz stereo pilot, the 38 kHz stereo
+                sub-channel (23–53 kHz) and RDS at 57 kHz."""
     ROWS = 120
+    KINDS = [("Audio", None), ("Channel (IF)", "if"), ("FM MPX (WFM)", "mpx")]
+    viewChanged = pyqtSignal(object)        # None / "if" / "mpx"
 
     def __init__(self, parent=None):
         super().__init__(parent)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        title = QLabel("Audio spectrum")
+        top = QHBoxLayout()
+        title = QLabel("Zoom")
         title.setObjectName("dim")
-        lay.addWidget(title)
+        top.addWidget(title)
+        self.kind_combo = QComboBox()
+        for name, k in self.KINDS:
+            self.kind_combo.addItem(name, k)
+        self.kind_combo.setToolTip("Audio: the sound you hear.\n"
+                                   "Channel (IF): a close-up of the tuned channel, with the filter edges.\n"
+                                   "FM MPX: for WFM, the stereo pilot (19 kHz), stereo (38 kHz) and RDS (57 kHz).")
+        self.kind_combo.currentIndexChanged.connect(self._kind_changed)
+        top.addWidget(self.kind_combo)
+        self.note = QLabel("")
+        self.note.setObjectName("dim")
+        top.addWidget(self.note, 1)
+        lay.addLayout(top)
         self.glw = pg.GraphicsLayoutWidget()
         self.glw.setBackground("#080c10")
         self.glw.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -54,32 +74,113 @@ class AudioView(QWidget):
         from .widgets import speed_up_plot
         speed_up_plot(self.p, (self.curve,))
         speed_up_plot(self.w)
+        # passband edges (Channel view) and MPX markers
+        self.edges = [pg.InfiniteLine(angle=90, pen=pg.mkPen("#ff6b6b", width=1, style=Qt.PenStyle.DashLine))
+                      for _ in range(2)]
+        self.marks = []
+        for khz, txt in ((19, "pilot 19"), (38, "stereo 38"), (57, "RDS 57")):
+            ln = pg.InfiniteLine(pos=khz, angle=90, pen=pg.mkPen((255, 204, 102, 120), width=1))
+            lb = pg.TextItem(txt, color=(255, 204, 102, 200), anchor=(0.5, 0))
+            self.marks.append((ln, lb, khz))
+        for it in self.edges:
+            self.p.addItem(it)
+            it.setVisible(False)
+        for ln, lb, _ in self.marks:
+            self.p.addItem(ln)
+            self.p.addItem(lb, ignoreBounds=True)
+            ln.setVisible(False)
+            lb.setVisible(False)
         self.p.setYRange(-110, -10, padding=0)
-        self.p.getAxis("left").setTicks([[(-100, "-100"), (-60, "-60"), (-20, "-20")]])
-        self.set_max_khz(6)
         self.img = pg.ImageItem()
         self.w.addItem(self.img)
         self.img.setLookupTable(pg.colormap.get("inferno").getLookupTable(nPts=256))
-        self.cols = len(self.freqs)
-        self.wf = np.full((self.ROWS, self.cols), -140.0, np.float32)
         self.w.setYRange(0, self.ROWS, padding=0)
         self.glw.ci.layout.setRowStretchFactor(0, 3)
         self.glw.ci.layout.setRowStretchFactor(1, 2)
+        self.kind = None
+        self.max_khz = 6
+        self._reset(len(self.freqs))
+        self.set_max_khz(6)
+
+    def _reset(self, cols):
+        self.cols = cols
+        self.wf = np.full((self.ROWS, cols), -140.0, np.float32)
         self.avg = None
+        self.floor = None
+
+    def _kind_changed(self):
+        self.kind = self.kind_combo.currentData()
+        self._reset(len(self.freqs) if self.kind is None else 1)
+        for it in self.edges:
+            it.setVisible(False)
+        for ln, lb, _ in self.marks:
+            ln.setVisible(self.kind == "mpx")
+            lb.setVisible(self.kind == "mpx")
+        if self.kind is None:
+            self.p.getAxis("left").setTicks([[(-100, "-100"), (-60, "-60"), (-20, "-20")]])
+            self.p.setYRange(-110, -10, padding=0)
+            self.set_max_khz(self.max_khz)
+        else:
+            self.p.getAxis("left").setTicks(None)
+        self.note.setText("")
+        self.viewChanged.emit(self.kind)
+
+    def set_kind(self, kind):
+        i = next((j for j, (_, k) in enumerate(self.KINDS) if k == kind), 0)
+        self.kind_combo.setCurrentIndex(i)
 
     def set_max_khz(self, k):
         self.max_khz = k
-        self.p.setXRange(0, k, padding=0)
+        if self.kind is None:
+            self.p.setXRange(0, k, padding=0)
 
-    def update_frame(self, afft):
-        if afft is None:
+    def update_frame(self, afft, tap=None, mode=None, bw=None):
+        if self.kind is None:
+            self._draw(self.freqs, afft, (-105, -35))
             return
-        self.avg = afft if self.avg is None else 0.5 * self.avg + 0.5 * afft
-        self.curve.setData(self.freqs, self.avg)
+        if self.kind == "mpx" and mode != "WFM":
+            self.note.setText("FM MPX needs WFM (FM broadcast)")
+            return
+        if tap is None or tap.get("kind") != self.kind:
+            return
+        self.note.setText(f"{tap['rate']/1e3:g} kHz wide" if self.kind == "if" else "")
+        khz, db = tap["khz"], tap["db"]
+        if self.cols != len(khz):
+            self._reset(len(khz))
+            lo, hi = float(khz[0]), float(khz[-1])
+            self.p.setXRange(0 if self.kind == "mpx" else lo, 100 if self.kind == "mpx" else hi, padding=0)
+        if self.kind == "if" and bw:
+            if mode == "USB":
+                a, b = 0.2, bw / 1e3
+            elif mode == "LSB":
+                a, b = -bw / 1e3, -0.2
+            else:
+                a, b = -bw / 2e3, bw / 2e3
+            for it, x in zip(self.edges, (a, b)):
+                it.setValue(x)
+                it.setVisible(True)
+        # follow the noise floor so weak and strong signals both fit
+        fl = float(np.percentile(db, 20))
+        self.floor = fl if self.floor is None else self.floor + 0.1 * (fl - self.floor)
+        lo, hi = self.floor - 10, self.floor + 70
+        self.p.setYRange(lo, hi, padding=0)
+        t0 = int(np.ceil(lo / 10.0)) * 10
+        self.p.getAxis("left").setTicks([[(v, f"{v}") for v in (t0, t0 + 30, t0 + 60)]])
+        for ln, lb, k in self.marks:
+            lb.setPos(k, hi)
+        self._draw(khz, db, (self.floor - 3, self.floor + 45))
+
+    def _draw(self, x, y, levels):
+        if y is None:
+            return
+        self.avg = y if self.avg is None or len(self.avg) != len(y) else 0.5 * self.avg + 0.5 * y
+        self.curve.setData(x, self.avg)
+        if self.wf.shape[1] != len(y):
+            self._reset(len(y))
         self.wf[1:] = self.wf[:-1]
-        self.wf[0] = afft
-        self.img.setImage(self.wf, autoLevels=False, levels=(-105, -35))
-        self.img.setRect(QRectF(0, 0, self.freqs[-1], self.ROWS))
+        self.wf[0] = y
+        self.img.setImage(self.wf, autoLevels=False, levels=levels)
+        self.img.setRect(QRectF(float(x[0]), 0, float(x[-1] - x[0]), self.ROWS))
 
 
 class HistoryView(QWidget):

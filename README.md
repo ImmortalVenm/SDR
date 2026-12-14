@@ -6,7 +6,7 @@ A desktop receiver for RTL-SDR dongles (built for the Nooelec NESDR Mini / R820T
 
 **Receiving**
 - **Channel and fine-tune knobs**: endless 24-click knobs. Channel steps by the Step size; Fine steps 10 Hz to 1 kHz depending on mode.
-- Spectrum and waterfall display. Click to tune, drag VFOs, and drag the passband edges to set bandwidth. **Zoom** with the − / + buttons or the span list (Full … 50 kHz) in the spectrum's corner, or Ctrl+wheel; when zoomed in, the display follows the tuning line. The waterfall has time stamps, and the band plan and bookmarks are drawn on the spectrum.
+- Spectrum and waterfall display. Click to tune, drag VFOs, and drag the passband edges to set bandwidth. **Zoom** with the − / + buttons or the span list (Full … 50 kHz) in the tab row, Ctrl+wheel, or the **level bar** beside the spectrum (Zoom, Range, Offset and waterfall Contrast sliders); when zoomed in, the display follows the tuning line. Four spectrum styles, and optional **peak markers** that label the strongest signals. The waterfall has time stamps, and the band plan and bookmarks are drawn on the spectrum.
 - WFM with a real stereo decoder (~30 dB separation) and **RDS/RBDS**, which shows the station name, RadioText, programme type and **K/W call sign**. Also NFM, AM, USB, LSB and CW.
 - **Up to 8 VFOs** inside the sampled bandwidth. Each one has its own mode, bandwidth, squelch, volume, pan, AGC, noise reduction, tone squelch and decoder. A new VFO goes on the next free channel and copies the squelch and tone of the VFO you're on. **VFO presets** save a whole set of VFOs and load it back in one click.
 - **Audio DSP:**
@@ -27,7 +27,7 @@ A desktop receiver for RTL-SDR dongles (built for the Nooelec NESDR Mini / R820T
 - Bookmarks with groups and search; they remember the squelch and tone squelch. You can import from **SDR#** (`frequencies.xml`), **Gqrx** (`bookmarks.csv`), **SDR++** (`frequency_manager_config.json`) or CSV.
 
 **Recording and replay**
-- Audio WAV recording, optionally written only while the squelch is open. Raw IQ recording that you can play back and tune around in later.
+- Audio WAV recording, optionally written only while the squelch is open, with a built-in **▶ Play** button. Raw IQ recording (16-bit, or 8-bit at half the size) that you can play back and tune around in later; long recordings continue in a new file every 4 GB. A **Back to radio** bar takes you from playback to the live dongle.
 - **Time-shift**: the last 30 s to 10 min of audio is always kept in memory, so you can press **⟲ Save last 30 s** after you hear something interesting.
 - **Recording scheduler**: runs once, daily, on weekdays or on weekends. It tunes and records audio and/or IQ.
 
@@ -43,7 +43,8 @@ A desktop receiver for RTL-SDR dongles (built for the Nooelec NESDR Mini / R820T
   - A built-in **simulator**, so you can try everything without hardware
 
 **Displays**
-- Audio spectrum and waterfall panel.
+- **Zoom panel**: the audio spectrum, a close-up of the tuned channel with the filter edges, or (WFM) the **FM MPX** baseband showing the 19 kHz stereo pilot, 38 kHz stereo and 57 kHz RDS.
+- A **hint bar** that explains silence (Mute on, a muted VFO, volume at 0, tone squelch blocking a signal, a decoder in the wrong mode) with a one-click fix.
 - **Signal history** graph with CSV logging.
 - **S-meter** that shows either SNR and dBFS, or S-units and dBm. It can be calibrated, and the calibration follows RF gain changes.
 
@@ -55,13 +56,13 @@ A desktop receiver for RTL-SDR dongles (built for the Nooelec NESDR Mini / R820T
 
 ### Ubuntu / Debian — .deb
 ```bash
-sudo apt install ./skywave-sdr_1.7.0-1_amd64.deb
+sudo apt install ./skywave-sdr_1.8.0-1_amd64.deb
 ```
 This installs the app to `/opt/skywave-sdr`, adds a menu entry and the `skywave` command, adds a **udev rule** so you don't need root to use the dongle, and blacklists the DVB-T TV driver.
 
 ### Any Linux — AppImage
 ```bash
-chmod +x SkywaveSDR-1.7.0-x86_64.AppImage && ./SkywaveSDR-1.7.0-x86_64.AppImage
+chmod +x SkywaveSDR-1.8.0-x86_64.AppImage && ./SkywaveSDR-1.8.0-x86_64.AppImage
 ```
 An AppImage can't install udev rules. Either install the `rtl-sdr` package (it ships them) or use the .deb.
 
@@ -124,7 +125,8 @@ Older `~/.skywave` settings are migrated automatically. Recordings go to `~/Skyw
 - **Choppy audio**: lower *Display → Display rate*, make the window smaller, or hide the Audio spectrum / Signal history panels. With rtl_tcp over Wi-Fi, see the rtl_tcp section above.
 - **"usb_claim_interface error"**: another program (dump1090, rtl_tcp, or the DVB driver) has the dongle.
 - **`undefined symbol: rtlsdr_set_dithering`**: your copy is missing the bundled RTL-SDR driver. Install the 1.5.0-2 or newer .deb, or when running from source run `pip install pyrtlsdrlib`.
-- **No sound**: the status bar says "no audio device". On Linux, install `libportaudio2`.
+- **No sound**: check the orange hint bar under the controls; it names the cause (Mute, VFO muted, tone squelch…) and has a fix button. If it says there's no sound device, on Linux install `libportaudio2`.
+- **GMRS radios sound distorted**: use 20 kHz bandwidth (the FRS/GMRS bookmarks and band do this from 1.8.0).
 - **Tone squelch** needs about 1–2 s to recognise a tone, so the first moment of each transmission is muted. Use *Save last 30 s* if you missed it.
 - **Crashes** are written to `skywave.log`. Use Radio tab → *Open settings/log folder*.
 
@@ -141,6 +143,8 @@ skywave/            the application package (python -m skywave)
   aprs.py           APRS parsing: Mic-E, compressed, objects, weather (+ encoders)
   aprsdb.py         station database, tracks, persistence
   mapview.py        OpenStreetMap tile map widget
+  player.py         plays audio recordings
+  recorder.py       WAV recorders (audio, IQ 8/16-bit, 4 GB split)
   sources.py        RTL-SDR (async), rtl_tcp, IQ file, simulator
   engine.py         DSP thread: VFOs, mixing, time-shift, UDP, decoders
   scanner.py        spectrum-parallel scanner
