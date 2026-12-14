@@ -52,7 +52,7 @@ jobs:
         with:
           name: SkywaveSDR-windows
           path: dist/installer/*.exe
-          retention-days: 3      # releases keep the real copies; old build files fill the storage quota
+          retention-days: 3      # releases keep the real copies; old build files fill the storage quota (500 MB)
 
   linux:
     needs: test
@@ -74,13 +74,16 @@ jobs:
           dist/skywave/skywave --selftest
       - run: bash packaging/linux/build_deb.sh
       - run: bash packaging/linux/build_appimage.sh
+      # The .deb + AppImage are ~200 MB, and a free account has 500 MB of artifact storage in all,
+      # so they're only kept for release (tag) runs, which hand them to the release job.
       - uses: actions/upload-artifact@v6
+        if: startsWith(github.ref, 'refs/tags/v')
         with:
           name: SkywaveSDR-linux
           path: |
             dist/deb/*.deb
             dist/*.AppImage
-          retention-days: 3
+          retention-days: 1
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
