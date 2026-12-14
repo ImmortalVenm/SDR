@@ -52,6 +52,7 @@ jobs:
         with:
           name: SkywaveSDR-windows
           path: dist/installer/*.exe
+          retention-days: 3      # releases keep the real copies; old build files fill the storage quota
 
   linux:
     needs: test
@@ -79,6 +80,7 @@ jobs:
           path: |
             dist/deb/*.deb
             dist/*.AppImage
+          retention-days: 3
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
