@@ -35,7 +35,9 @@ from .engine import Engine
 from .recorder import audio_filename, iq_filename
 from .rigctl import RigctlServer
 from .scanner import Channel, Scanner
-from .sources import IQFileSource, RtlSdrSource, RtlTcpSource, SimulatorSource, SourceError, R820T_GAINS
+from .sources import (IQFileSource, RtlSdrSource, RtlTcpSource, SimulatorSource, SourceError, R820T_GAINS,
+                      is_audio_recording, wav_info)
+from .player import WavPlayer
 from .spectrum_view import SpectrumView
 from .widgets import FreqDisplay, KHzSpin, Led, SignalMeter, TuneKnob, fmt_freq, parse_freq
 
@@ -306,7 +308,9 @@ class MainWindow(QMainWindow):
         r2.addWidget(self.vol_slider)
         self.mute_btn = QPushButton("Mute")
         self.mute_btn.setCheckable(True)
-        self.mute_btn.toggled.connect(lambda on: setattr(self.engine.audio, "muted", on))
+        self.mute_btn.setObjectName("mute")
+        self.mute_btn.setToolTip("Mute all sound (M key)")
+        self.mute_btn.toggled.connect(lambda on: (setattr(self.engine.audio, "muted", on), self._update_hint()))
         r2.addWidget(self.mute_btn)
         r2.addSpacing(6)
         r2.addWidget(QLabel("Squelch"))
@@ -378,6 +382,7 @@ class MainWindow(QMainWindow):
         r3.addWidget(self.ts_btn)
         root.addLayout(r3)
         self._build_alert_banner(root)
+        self._build_hint_bar(root)
 
         # --- main area
         split = QSplitter(Qt.Orientation.Horizontal)
@@ -392,9 +397,16 @@ class MainWindow(QMainWindow):
         self.view.vb1.sigXRangeChanged.connect(lambda *a: self._zoom_sync_timer.start())
         self._zoom_restored = False
         self.vsplit = QSplitter(Qt.Orientation.Vertical)
-        self.vsplit.addWidget(self.view)
+        specw = QWidget()
+        sh = QHBoxLayout(specw)
+        sh.setContentsMargins(0, 0, 0, 0)
+        sh.setSpacing(2)
+        sh.addWidget(self.view, 1)
+        sh.addWidget(self._build_level_bar())
+        self.vsplit.addWidget(specw)
         self.bottom = QSplitter(Qt.Orientation.Horizontal)
         self.audio_view = AudioView()
+        self.audio_view.viewChanged.connect(self.engine.set_tap)
         self.history = HistoryView()
         self.history.log_btn.toggled.connect(self._history_log)
         self.history.export_btn.clicked.connect(self._history_export)
@@ -991,8 +1003,9 @@ class MainWindow(QMainWindow):
         self.rec_iq_btn = QPushButton("●  Record raw IQ")
         self.rec_iq_btn.setCheckable(True)
         self.rec_iq_btn.setObjectName("rec")
-        self.rec_iq_btn.setToolTip("Records the full sampled bandwidth. 2.4 Msps ≈ 9.6 MB per second.\n"
-                                   "Play it back later with Radio → Source → IQ file and tune around.")
+        self.rec_iq_btn.setToolTip("Records the full sampled bandwidth: at 2.4 Msps about 9.6 MB per second\n"
+                                   "(16-bit) or 4.8 MB per second (8-bit). Long recordings continue in a new\n"
+                                   "file (…_part2.wav) every 4 GB. Play it back with “Play selected IQ”.")
         self.rec_iq_btn.clicked.connect(self._rec_iq)
         v.addWidget(self.rec_audio_btn)
         self.rec_gate = QCheckBox("Audio: skip dead air")
@@ -1000,22 +1013,41 @@ class MainWindow(QMainWindow):
         self.rec_gate.toggled.connect(lambda on: setattr(self.engine, "rec_gate", on))
         v.addWidget(self.rec_gate)
         v.addWidget(self.rec_iq_btn)
+        fq = QHBoxLayout()
+        fq.addWidget(QLabel("IQ format"))
+        self.iq_bits = QComboBox()
+        self.iq_bits.addItem("16-bit (best quality)", 16)
+        self.iq_bits.addItem("8-bit (half the size)", 8)
+        self.iq_bits.setToolTip("8-bit is the RTL-SDR's own resolution, so it loses very little and\n"
+                                "halves the file size. 16-bit keeps more detail after the DSP.")
+        fq.addWidget(self.iq_bits, 1)
+        v.addLayout(fq)
         self.rec_info = QLabel("")
         self.rec_info.setObjectName("dim")
         v.addWidget(self.rec_info)
         v.addWidget(QLabel("Recordings this session"))
         self.rec_list = QListWidget()
-        self.rec_list.itemDoubleClicked.connect(self._open_recording)
+        self.rec_list.setToolTip("Double-click to play. Audio recordings play here; IQ recordings replace the\n"
+                                 "radio until you press “Back to radio”.")
+        self.rec_list.itemDoubleClicked.connect(lambda it: self._play_recording(it.data(Qt.ItemDataRole.UserRole)))
         v.addWidget(self.rec_list, 1)
         h = QHBoxLayout()
         o = QPushButton("Open folder")
         o.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(self.rec_dir.text())))
-        pl = QPushButton("Play selected IQ")
-        pl.setToolTip("Switch the source to the selected IQ recording")
-        pl.clicked.connect(self._play_selected_iq)
+        self.play_btn = QPushButton("▶  Play")
+        self.play_btn.setToolTip("Play the selected recording (or pick a file).\n"
+                                 "Audio recordings play here; IQ recordings are tuned like a live radio.")
+        self.play_btn.clicked.connect(self._play_clicked)
+        self.play_stop_btn = QPushButton("■  Stop")
+        self.play_stop_btn.clicked.connect(self._stop_playback)
+        self.play_stop_btn.setEnabled(False)
         h.addWidget(o)
-        h.addWidget(pl)
+        h.addWidget(self.play_btn)
+        h.addWidget(self.play_stop_btn)
         v.addLayout(h)
+        self.play_info = QLabel("")
+        self.play_info.setObjectName("dim")
+        v.addWidget(self.play_info)
 
         ts = QGroupBox("Time-shift (instant replay)")
         tg = QGridLayout(ts)
@@ -1406,6 +1438,95 @@ class MainWindow(QMainWindow):
         v.addLayout(h)
         return g
 
+    def _build_hint_bar(self, root):
+        """One-line notice under the controls for things that silently stop the sound
+        (mute, a muted VFO, tone squelch, IQ playback…), with a button that fixes it."""
+        from PyQt6.QtWidgets import QFrame
+        self.hint_bar = QFrame()
+        self.hint_bar.setObjectName("hintbar")
+        h = QHBoxLayout(self.hint_bar)
+        h.setContentsMargins(10, 3, 6, 3)
+        self.hint_lbl = QLabel()
+        self.hint_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        h.addWidget(self.hint_lbl, 1)
+        self.hint_btn = QPushButton()
+        self.hint_btn.clicked.connect(self._hint_action)
+        h.addWidget(self.hint_btn)
+        self._hint_fix = None
+        self._hint_key = None
+        self.hint_bar.hide()
+        root.addWidget(self.hint_bar)
+
+    def _current_hint(self, fr=None):
+        """(key, text, button text, fix) for the most important problem, or None."""
+        src = self.engine.source
+        if self.engine.running and src is not None and not src.tunable and src.name == "IQ file":
+            name = os.path.basename(getattr(src, "path", "") or "")
+            return ("iq", f"▶ Playing a recording: {name} — you can tune inside it, but not scan.",
+                    "Back to radio", self.back_to_radio)
+        if not self.engine.running:
+            return None
+        if not self.engine.audio.available:
+            return ("dev", "⚠ No sound device is open — pick one in Radio → Audio output.", "Open Radio tab",
+                    lambda: self._show_side_tab("Radio"))
+        if self.mute_btn.isChecked():
+            return ("mute", "🔇 All sound is muted. (The M key turns Mute on and off.)", "Unmute",
+                    lambda: self.mute_btn.setChecked(False))
+        if self.vol_slider.value() == 0:
+            return ("vol", "🔈 The volume is at 0.", "Volume up", lambda: self.vol_slider.setValue(60))
+        vu = self.av
+        if vu.muted:
+            return ("vfomute", f"🔇 {vu.name} is muted (VFOs tab).", f"Unmute {vu.name}",
+                    lambda: (self._vfo_audio(vu.id, muted=False), self._update_vfo_rows()))
+        dec = getattr(vu, "decoder", "None")
+        if dec and dec != "None" and self.mode != "NFM":
+            return ("decmode", f"The {dec.split(' (')[0]} decoder only works in NFM — it's idle in {self.mode}.",
+                    "Switch to NFM", lambda: self.set_mode("NFM", user=True))
+        if fr is not None and vu.tone and self.mode == "NFM" and fr.get("snr", 0) > 12:
+            got = fr.get("ctcss")
+            if not got or abs(got - vu.tone) > 0.5:
+                has = f"its tone is {got:.1f} Hz" if got else "it has no tone"
+                return ("tone", f"Tone squelch {vu.tone:.1f} Hz is blocking this signal — {has}.",
+                        "Turn tone squelch off", lambda: self.tone_combo.setCurrentIndex(0))
+        return None
+
+    def _update_hint(self, fr=None):
+        if not hasattr(self, "hint_bar"):
+            return
+        h = self._current_hint(fr)
+        if h is None:
+            # the tone hint needs a signal to judge; keep it up a few seconds after the signal drops
+            if self._hint_key == "tone" and time.monotonic() - getattr(self, "_hint_tone_t", 0) < 4:
+                return
+            self._hint_key, self._hint_fix = None, None
+            self.hint_bar.hide()
+            return
+        key, text, btn, fix = h
+        if key == "tone":
+            self._hint_tone_t = time.monotonic()
+        self._hint_key, self._hint_fix = key, fix
+        self.hint_lbl.setText(text)
+        self.hint_btn.setText(btn)
+        self.hint_bar.setProperty("warn", "true" if key in ("mute", "vfomute", "vol", "tone", "dev") else "false")
+        self.hint_bar.style().unpolish(self.hint_bar)
+        self.hint_bar.style().polish(self.hint_bar)
+        self.hint_bar.show()
+
+    def _hint_action(self):
+        fix = self._hint_fix
+        if fix:
+            fix()
+        self._update_hint()
+
+    def _show_side_tab(self, name):
+        t = getattr(self, "tabs", None)
+        if t is None:
+            return
+        for i in range(t.count()):
+            if t.tabText(i) == name:
+                t.setCurrentIndex(i)
+                return
+
     def _build_alert_banner(self, root):
         from PyQt6.QtWidgets import QFrame
         self.alert_banner = QFrame()
@@ -1495,6 +1616,14 @@ class MainWindow(QMainWindow):
         self.show_bms.toggled.connect(lambda on: self.view.set_overlays(bookmarks=on))
         self.peak_hold = QCheckBox("Peak hold")
         self.peak_hold.toggled.connect(self.view.set_peak_hold)
+        self.spec_style = QComboBox()
+        for name, key in self.view.STYLES:
+            self.spec_style.addItem(name, key)
+        self.spec_style.currentIndexChanged.connect(lambda: self.view.set_style(self.spec_style.currentData()))
+        f.addRow("Spectrum style", self.spec_style)
+        self.peak_marks = QCheckBox("Mark the strongest signals (frequency labels)")
+        self.peak_marks.toggled.connect(self.view.set_peak_marks)
+        f.addRow(self.peak_marks)
         self.wf_toggle = QCheckBox("Show waterfall  (Home)")
         self.wf_toggle.setChecked(True)
         self.wf_toggle.toggled.connect(self.view.set_waterfall_visible)
@@ -1503,7 +1632,7 @@ class MainWindow(QMainWindow):
         self.tmarks = QCheckBox("Waterfall time stamps")
         self.tmarks.toggled.connect(lambda on: setattr(self.view, "time_marks", on))
         f.addRow(self.tmarks)
-        self.show_audio = QCheckBox("Audio spectrum panel")
+        self.show_audio = QCheckBox("Zoom panel (audio / channel / FM MPX)")
         self.show_audio.toggled.connect(self._bottom_panels)
         self.show_hist = QCheckBox("Signal history panel")
         self.show_hist.toggled.connect(self._bottom_panels)
@@ -1732,7 +1861,11 @@ class MainWindow(QMainWindow):
     # ---------------------------------------------------------------- settings
     def _apply_settings_to_ui(self):
         s = self.s
-        self.src_combo.setCurrentText(s["source"])
+        self._live_source = s.get("live_source") or "RTL-SDR (USB)"
+        if s["source"] == "IQ file":      # playback is temporary: start on the radio again
+            self.src_combo.setCurrentText(self._live_source)
+        else:
+            self.src_combo.setCurrentText(s["source"])
         self.dev_idx.setValue(int(s["device_index"]))
         self.tcp_host.setText(s["tcp_host"])
         self.tcp_port.setValue(int(s["tcp_port"]))
@@ -1767,6 +1900,7 @@ class MainWindow(QMainWindow):
         self.tone_filter.setChecked(bool(s["tone_filter"]))
         self.rec_dir.setText(s["rec_dir"])
         self.rec_gate.setChecked(bool(s["rec_gate"]))
+        self.iq_bits.setCurrentIndex(max(0, self.iq_bits.findData(int(s.get("iq_bits", 16)))))
         self.engine.rec_gate = bool(s["rec_gate"])
         self.scan_thr.setValue(float(s["scan_threshold"]))
         self.scan_dwell.setValue(int(s["scan_dwell_ms"]))
@@ -1784,6 +1918,10 @@ class MainWindow(QMainWindow):
         self.wf_toggle.setChecked(bool(s.get("waterfall", True)))
         self.tmarks.setChecked(bool(s.get("time_marks", True)))
         self.show_audio.setChecked(bool(s.get("audio_panel", True)))
+        self.spec_style.setCurrentIndex(max(0, self.spec_style.findData(s.get("spec_style", "fill"))))
+        self.peak_marks.setChecked(bool(s.get("peak_marks", False)))
+        self.contrast_sl.setValue(int(s.get("wf_contrast", 50)))
+        self.audio_view.set_kind(s.get("zoom_view"))
         self.show_hist.setChecked(bool(s.get("history_panel", True)))
         self._bottom_panels()
         self.meter_mode.setCurrentIndex(1 if s.get("meter_mode") == "s" else 0)
@@ -1833,7 +1971,8 @@ class MainWindow(QMainWindow):
     def _collect_settings(self):
         s = self.s
         s.update(
-            source=self.src_combo.currentText(), device_index=self.dev_idx.value(),
+            source=self.src_combo.currentText(), live_source=getattr(self, "_live_source", "RTL-SDR (USB)"),
+            device_index=self.dev_idx.value(),
             tcp_host=self.tcp_host.text().strip(), tcp_port=self.tcp_port.value(), iq_file=self.iq_path.text(),
             sample_rate=self.rate_combo.currentData(), ppm=self.ppm.value(), bias_tee=self.bias_cb.isChecked(),
             alert_counties=self.alert_counties.text(), alert_tests=self.alert_tests.isChecked(),
@@ -1847,7 +1986,7 @@ class MainWindow(QMainWindow):
             peak_hold=self.peak_hold.isChecked(), auto_mode=self.auto_mode.isChecked(),
             stereo=self.stereo.isChecked(), deemph=self.deemph.currentData(),
             tone_filter=self.tone_filter.isChecked(), rec_dir=self.rec_dir.text(),
-            rec_gate=self.rec_gate.isChecked(), scan_threshold=self.scan_thr.value(),
+            rec_gate=self.rec_gate.isChecked(), iq_bits=self.iq_bits.currentData(), scan_threshold=self.scan_thr.value(),
             vfos=[dict(name=v.name, freq=v.freq, mode=v.mode, bw=v.bw[v.mode], volume=v.volume, pan=v.pan,
                        muted=v.muted, squelch=v.squelch) for v in list(self.vfo_list.values())[1:]],
             nb_level=self.nb_combo.currentIndex(), rds=self.rds_cb.isChecked(),
@@ -1858,7 +1997,9 @@ class MainWindow(QMainWindow):
             map_view=[self.map.lat, self.map.lon, self.map.zoom], map_age=self.map_age.currentData(),
             map_tracks=self.map_tracks.isChecked(), map_labels=self.map_labels.isChecked(),
             map_rings=self.map_rings.isChecked(), map_tiles=self.map.url, map_dim=self.map.dim,
-            audio_panel=self.show_audio.isChecked(), history_panel=self.show_hist.isChecked(),
+            audio_panel=self.show_audio.isChecked(), zoom_view=self.audio_view.kind,
+            spec_style=self.spec_style.currentData(), peak_marks=self.peak_marks.isChecked(),
+            wf_contrast=self.contrast_sl.value(), history_panel=self.show_hist.isChecked(),
             meter_mode=self.meter_mode.currentData(), meter_cal_k=self.meter.cal_k,
             timeshift=self.ts_len.currentData(), audio_device=self.audio_dev.currentData(), udp_host=self.udp_host.text(), udp_port=self.udp_port.value(),
             udp_stereo=self.udp_stereo.isChecked(), schedule=[e.to_dict() for e in self.schedule],
@@ -1884,6 +2025,8 @@ class MainWindow(QMainWindow):
         except Exception as e:
             print("Could not save settings:", e, file=sys.stderr)
         self.rig.stop()
+        if hasattr(self, "player"):
+            self.player.stop()
         self.engine.shutdown()
         ev.accept()
 
@@ -1926,6 +2069,8 @@ class MainWindow(QMainWindow):
             return
         if not src.tunable:
             self.vfo = self.engine.vfo
+        elif self.src_combo.currentText() != "IQ file":
+            self._live_source = self.src_combo.currentText()
         self._populate_gains(src.gains())
         self.source_lbl.setText(src.name)
         self.power_btn.setToolTip(f"Source: {src.name}")
@@ -1997,6 +2142,8 @@ class MainWindow(QMainWindow):
 
     def _vol_changed(self, v):
         self.engine.audio.volume = (v / 100.0) ** 2 * 1.5
+        if hasattr(self, "hint_bar"):
+            self._update_hint()
 
     def _sq_changed(self, v):
         self.av.squelch = int(v)
@@ -2008,6 +2155,71 @@ class MainWindow(QMainWindow):
         if hi - lo < 10:
             hi = lo + 10
         self.view.set_db_range(lo, hi)
+        self._sync_level_bar()
+
+    # ---------------------------------------------------------------- level bar (A2)
+    def _build_level_bar(self):
+        """Four slim sliders beside the spectrum, like SDR#'s zoom bar:
+        Zoom (span), Range (dB from top to bottom), Offset (top of the scale), Contrast (waterfall)."""
+        from PyQt6.QtWidgets import QFrame
+        bar = QFrame()
+        bar.setObjectName("levelbar")
+        g = QGridLayout(bar)
+        g.setContentsMargins(2, 4, 2, 4)
+        g.setHorizontalSpacing(0)
+        g.setVerticalSpacing(2)
+        defs = [("zoom_sl", "Z", 0, 100, "Zoom: drag up to zoom in around the tuned frequency"),
+                ("range_sl", "R", 20, 160, "Range: how many dB the spectrum shows, top to bottom"),
+                ("offset_sl", "O", -100, 20, "Offset: the level at the top of the spectrum (dBFS)"),
+                ("contrast_sl", "C", 0, 100, "Contrast: up = only stronger signals stand out on the waterfall")]
+        for col, (attr, letter, lo, hi, tip) in enumerate(defs):
+            sl = QSlider(Qt.Orientation.Vertical, minimum=lo, maximum=hi)
+            sl.setToolTip(tip)
+            sl.setFixedWidth(18)
+            lb = QLabel(letter)
+            lb.setToolTip(tip)
+            lb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lb.setObjectName("dim")
+            g.addWidget(sl, 0, col, Qt.AlignmentFlag.AlignHCenter)
+            g.addWidget(lb, 1, col)
+            setattr(self, attr, sl)
+        self.zoom_sl.valueChanged.connect(self._zoom_slider)
+        self.range_sl.valueChanged.connect(self._range_offset_slider)
+        self.offset_sl.valueChanged.connect(self._range_offset_slider)
+        self.contrast_sl.valueChanged.connect(self.view.set_wf_contrast)
+        self.contrast_sl.setValue(50)
+        return bar
+
+    def _zoom_slider(self, v):
+        full = self.view.full_span()
+        if not full or getattr(self, "_lb_sync", False):
+            return
+        span = full * (10e3 / full) ** (v / 100.0)
+        self.view.zoom_to(span, self.vfo)
+
+    def _range_offset_slider(self, *_):
+        if getattr(self, "_lb_sync", False):
+            return
+        top, rng = self.offset_sl.value(), self.range_sl.value()
+        self._lb_sync = True
+        self.db_max.setValue(top)
+        self.db_min.setValue(max(-160, top - rng))
+        self._lb_sync = False
+        self._db_changed()
+
+    def _sync_level_bar(self):
+        if not hasattr(self, "range_sl") or getattr(self, "_lb_sync", False):
+            return
+        self._lb_sync = True
+        hi, lo = self.db_max.value(), self.db_min.value()
+        self.offset_sl.setValue(hi)
+        self.range_sl.setValue(max(20, hi - lo))
+        full, span = self.view.full_span(), self.view.view_span()
+        if full and span > 0:
+            import math
+            v = 100 * math.log(max(span, 10e3) / full) / math.log(10e3 / full) if full > 10e3 else 0
+            self.zoom_sl.setValue(int(round(min(max(v, 0), 100))))
+        self._lb_sync = False
 
     def _source_fields(self, t):
         vis = {
@@ -2141,6 +2353,7 @@ class MainWindow(QMainWindow):
         if self._zoom_restored and full:
             self.s["zoom_span"] = 0.0 if span >= full * 0.98 else float(span)
         self._sync_zoom_combo()
+        self._sync_level_bar()
 
     def _sync_zoom_combo(self):
         full, span = self.view.full_span(), self.view.view_span()
@@ -2335,7 +2548,7 @@ class MainWindow(QMainWindow):
             self._update_tuning_ui()
         self.meter.set(fr["level"], fr["snr"], self.sq_slider.value(), fr["vfo"])
         if self.show_audio.isChecked():
-            self.audio_view.update_frame(fr.get("afft"))
+            self.audio_view.update_frame(fr.get("afft"), fr.get("tapfft"), fr["mode"], fr["bw"])
         self.history.add(time.time(), fr["vfo"], fr["level"], fr["snr"])
         tone = fr.get("ctcss")
         self.ctcss_lbl.setText(f"CTCSS {tone:.1f} Hz" if tone else ("no tone" if fr["mode"] == "NFM" else ""))
@@ -2353,7 +2566,9 @@ class MainWindow(QMainWindow):
             if fr["rec_audio"] is not None:
                 parts.append(f"audio {fr['rec_audio']:.0f}s")
             if fr["rec_iq"] is not None:
-                parts.append(f"IQ {fr['rec_iq']:.0f}s ≈ {fr['rec_iq']*fr['fs']*4/1e6:.0f} MB")
+                part = fr.get("rec_iq_part", 1)
+                parts.append(f"IQ {fr['rec_iq']:.0f}s · {fr.get('rec_iq_mb', 0):.0f} MB"
+                             + (f" · file {part}" if part > 1 else ""))
             self.rec_info.setText("Recording: " + ", ".join(parts))
         self.scanner.on_frame(fr)
         if self.scanner.hit and self.hit_table.rowCount():
@@ -2363,6 +2578,7 @@ class MainWindow(QMainWindow):
         now = time.monotonic()
         if now - self._last_frame_t > 0.5:
             self._last_frame_t = now
+            self._update_hint(fr)
             inb = {v["id"]: v["inband"] for v in fr.get("vfos", [])}
             if inb != getattr(self, "_inband", None):
                 self._inband = inb
@@ -2380,7 +2596,7 @@ class MainWindow(QMainWindow):
         flt = self.bm_filter.text().lower().strip() if hasattr(self, "bm_filter") else ""
         self.bm_tree.clear()
         groups = {}
-        for b in sorted(self.bookmarks, key=lambda b: (b.group.lower(), b.freq)):
+        for b in sorted(self.bookmarks, key=store.bookmark_sort_key):
             if flt and flt not in b.name.lower() and flt not in b.group.lower() and flt not in f"{b.freq/1e6:.4f}":
                 continue
             if getattr(self, "bm_fav_only", None) is not None and self.bm_fav_only.isChecked() \
@@ -2549,8 +2765,16 @@ class MainWindow(QMainWindow):
                 return
         if self.engine.source and self.engine.source is not None \
                 and not self.engine.source.tunable:
-            QMessageBox.information(self, "Scanner", "The scanner needs a tunable source (not an IQ file).")
+            live = getattr(self, "_live_source", None) or "RTL-SDR (USB)"
+            r = QMessageBox.question(
+                self, "Scanner",
+                "Skywave is playing back an IQ recording. A recording can't be retuned, so it can't be "
+                f"scanned.\n\nSwitch back to the radio ({live}) and start scanning?")
             self.scan_btn.setChecked(False)
+            if r == QMessageBox.StandardButton.Yes:
+                self.back_to_radio()
+                if self.engine.running and self.engine.source is not None and self.engine.source.tunable:
+                    self._scan_toggle(True)
             return
         chans = self._scan_channels()
         if not chans:
@@ -2679,6 +2903,11 @@ class MainWindow(QMainWindow):
         if "decoder" in kw:
             vu.decoder = kw["decoder"]
             self.engine.set_decoder(vu.id, vu.decoder)
+            if vu.decoder != "None" and self.mode != "NFM":
+                # every decoder works on FM audio: switch so it isn't silently idle
+                self.set_mode("NFM", user=True)
+                self.statusBar().showMessage(f"{vu.decoder.split(' (')[0]} decoder: switched to NFM", 6000)
+            self._update_hint()
 
     def _apply_vfo_dsp(self, vu):
         self.engine.set_rx_opts(vu.id, agc=vu.agc, nr=vu.nr, anf=vu.anf, tone_sql=vu.tone)
@@ -2971,7 +3200,8 @@ class MainWindow(QMainWindow):
                 self.rec_iq_btn.setChecked(False)
                 return
             os.makedirs(self.rec_dir.text(), exist_ok=True)
-            self.engine.start_iq_rec(iq_filename(self.rec_dir.text(), self.engine.center, self.engine.fs))
+            self.engine.start_iq_rec(iq_filename(self.rec_dir.text(), self.engine.center, self.engine.fs),
+                                     bits=self.iq_bits.currentData())
         else:
             self.engine.stop_iq_rec(self.recFinished.emit)
             self.rec_info.setText("")
@@ -2982,19 +3212,97 @@ class MainWindow(QMainWindow):
         it.setData(Qt.ItemDataRole.UserRole, path)
         self.rec_list.insertItem(0, it)
 
-    def _open_recording(self, it):
-        QDesktopServices.openUrl(QUrl.fromLocalFile(it.data(Qt.ItemDataRole.UserRole)))
-
-    def _play_selected_iq(self):
+    # ---------------------------------------------------------------- playback
+    def _play_clicked(self):
         it = self.rec_list.currentItem()
-        path = it.data(Qt.ItemDataRole.UserRole) if it else None
-        if not path or not os.path.basename(path).startswith("IQ_"):
-            path, _ = QFileDialog.getOpenFileName(self, "Open IQ recording", self.rec_dir.text(), "WAV (*.wav)")
+        self._play_recording(it.data(Qt.ItemDataRole.UserRole) if it else None)
+
+    def _play_recording(self, path=None):
+        """Audio recordings play through the speakers; IQ recordings become the radio's source."""
+        if not path:
+            path, _ = QFileDialog.getOpenFileName(self, "Play a recording", self.rec_dir.text(), "WAV (*.wav)")
             if not path:
                 return
+        if not os.path.exists(path):
+            QMessageBox.warning(self, "Play", f"File not found:\n{path}")
+            return
+        name = os.path.basename(path)
+        if is_audio_recording(path):
+            return self._play_audio(path)
+        info = wav_info(path)
+        if info is None:
+            QMessageBox.warning(self, "Play", "That file can't be read as a WAV recording.")
+            return
+        fs, ch = info
+        if ch != 2:
+            return self._play_audio(path)
+        if fs <= 48_000 and not name.upper().startswith("IQ_"):
+            box = QMessageBox(self)
+            box.setWindowTitle("Play")
+            box.setText(f"“{name}” is a 2-channel file at only {fs:,} samples per second.\n\n"
+                        "That's usually an audio (sound) recording. Some sound-card radios do save IQ at "
+                        "this rate, though.")
+            snd = box.addButton("Play as sound", QMessageBox.ButtonRole.AcceptRole)
+            iqb = box.addButton("Tune it as IQ", QMessageBox.ButtonRole.ActionRole)
+            box.addButton(QMessageBox.StandardButton.Cancel)
+            box.exec()
+            if box.clickedButton() is snd:
+                return self._play_audio(path)
+            if box.clickedButton() is not iqb:
+                return
+        self._play_iq(path)
+
+    def _play_audio(self, path):
+        if not hasattr(self, "player"):
+            self.player = WavPlayer()
+            self._play_timer = QTimer(self, interval=250, timeout=self._play_tick)
+        if not self.player.play(path, self.engine.audio.device):
+            r = QMessageBox.question(self, "Play",
+                                     f"Skywave couldn't play it ({self.player.error}).\n\n"
+                                     "Open it in your media player instead?")
+            if r == QMessageBox.StandardButton.Yes:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+            return
+        self.play_stop_btn.setEnabled(True)
+        self._play_timer.start()
+        self._play_tick()
+
+    def _play_tick(self):
+        p = self.player
+        if not p.playing:
+            self._stop_playback()
+            return
+        fmt = lambda t: f"{int(t // 60)}:{int(t % 60):02d}"
+        self.play_info.setText(f"▶ {os.path.basename(p.path)}   {fmt(p.position)} / {fmt(p.duration)}")
+
+    def _stop_playback(self):
+        if hasattr(self, "player"):
+            self.player.stop()
+            self._play_timer.stop()
+        self.play_info.setText("")
+        self.play_stop_btn.setEnabled(False)
+
+    def _play_iq(self, path):
         self.iq_path.setText(path)
         self.src_combo.setCurrentText("IQ file")
         self.restart_radio()
+        if self.engine.running:
+            self.statusBar().showMessage("Playing an IQ recording — tune around inside it. "
+                                         "“Back to radio” returns to your dongle.", 8000)
+        self._update_hint()
+
+    def _play_selected_iq(self):        # kept for older scripts/tests
+        it = self.rec_list.currentItem()
+        self._play_recording(it.data(Qt.ItemDataRole.UserRole) if it else None)
+
+    def back_to_radio(self):
+        """Leave IQ-file playback and start the live source again."""
+        live = getattr(self, "_live_source", None) or "RTL-SDR (USB)"
+        if live == "IQ file":
+            live = "RTL-SDR (USB)"
+        self.src_combo.setCurrentText(live)
+        self.restart_radio()
+        self._update_hint()
 
     def _choose_iq(self):
         path, _ = QFileDialog.getOpenFileName(self, "Open IQ recording", self.rec_dir.text(), "WAV (*.wav)")
@@ -3057,6 +3365,11 @@ QPushButton:hover { border-color: #3f5a6c; }
 QPushButton:checked { background: #1d4a3a; border-color: #2f8f6a; color: #eafff5; }
 QPushButton#mode { padding: 5px 1px; }
 QFrame#zoombar { background: transparent; border: none; }
+QFrame#levelbar { background: #0b1015; border: 1px solid #1c2730; border-radius: 4px; }
+QFrame#hintbar { background: #11425e; border: 1px solid #3b9bd1; border-radius: 4px; }
+QFrame#hintbar[warn="true"] { background: #5a3a08; border-color: #e0a030; }
+QFrame#hintbar QLabel { color: #ffffff; font-weight: bold; background: transparent; }
+QPushButton#mute:checked { background: #7a1010; border-color: #ff5a5a; color: #ffffff; font-weight: bold; }
 QFrame#alertbanner { background: #7a1010; border: 1px solid #ff5a5a; border-radius: 4px; }
 QFrame#alertbanner[test="true"] { background: #11425e; border-color: #3b9bd1; }
 QFrame#alertbanner QLabel { color: #ffffff; font-weight: bold; }

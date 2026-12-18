@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.8.0 — 2026-12-14
+**Added**
+- **Zoom panel** (below the spectrum, like SDR#'s Zoom FFT). Pick what it shows:
+  - *Audio*: the sound you hear, as before.
+  - *Channel (IF)*: a close-up of the tuned channel before the channel filter, with the filter edges drawn as dashed lines.
+  - *FM MPX (WFM)*: the FM broadcast baseband, with the 19 kHz stereo pilot, the 38 kHz stereo sub-channel and 57 kHz RDS marked.
+- **Level bar** beside the spectrum: four slim sliders for **Z**oom, **R**ange (dB from top to bottom), **O**ffset (top of the scale) and waterfall **C**ontrast. They stay in step with the Display tab and the zoom buttons.
+- **Spectrum styles** (Display tab): line + light fill, line only, gradient fill, solid fill.
+- **Peak markers** (Display tab): labels the strongest signals in view with their frequency.
+- **8-bit IQ recording** (Record tab → IQ format): half the size of 16-bit, at the dongle's own resolution.
+- **▶ Play / ■ Stop** in the Record tab. Audio recordings play inside Skywave; IQ recordings become the radio's source. Double-clicking a recording plays it.
+- **Hint bar** under the controls. When something silently stops the sound it says what and offers a one-click fix: Mute on (the M key toggles it), volume at 0, the VFO muted, **tone squelch blocking a signal** (it shows the tone the signal actually has), a decoder outside NFM, no sound device, or IQ playback (**Back to radio**).
+
+**Fixed**
+- **"Play selected IQ" accepted audio recordings** and played noise or silence. Audio recordings are now recognised and played as sound; a 48 kHz file of unknown type asks which it is.
+- **Stuck on an IQ recording:** Scan showed "needs a tunable source" again and again. It now offers to switch back to the radio and scan. Skywave no longer starts on last session's recording.
+- **IQ recordings stopped with an error after about 7½ minutes** at 2.4 Msps, because a WAV file can't pass 4 GB. Long recordings now continue in `…_part2.wav`, `…_part3.wav` and so on.
+- **Decoders did nothing outside NFM.** Choosing a decoder now switches to NFM.
+- **GMRS radios sounded distorted.** GMRS uses 20 kHz channels (±5 kHz deviation) on channels 1–7 and 15–22, but Skywave used 12.5 kHz everywhere. The FRS/GMRS bookmarks, band and scan preset now use 20 kHz there (12.5 kHz on 8–14). Existing bookmarks are updated if you haven't changed them.
+- **FRS/GMRS bookmarks** were named inconsistently ("FRS 1"… / "FRS/GMRS 15"…) and sorted by frequency, so channels 1–14 looked missing. They're now "FRS/GMRS 1"–"FRS/GMRS 22", in channel order (MURS and NOAA too).
+- **APRS map looked blank.** It now explains when no stations have been decoded yet (and how to decode them), and when the street map can't be downloaded (with the reason).
+- With *Auto-level waterfall* off, the waterfall colours now follow the spectrum's range instead of a fixed −110…−40 dB.
+
+
 ## 1.7.0 — 2026-11-30
 **Added**
 - **HF reception** for dongles with direct sampling, such as the **RTL-SDR Blog V3**. Below 24 MHz Skywave switches the dongle to direct sampling (Q branch) automatically and back above 24 MHz, over USB and rtl_tcp alike. You can now tune down to 100 kHz. You need an HF antenna (long wire); the V3's dipole is for VHF/UHF.

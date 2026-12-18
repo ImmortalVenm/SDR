@@ -98,6 +98,10 @@ class Engine(QObject):
         self.udp = None              # (host, port, stereo)
         self._udp_sock = None
         self._afft_buf = np.zeros(0, np.float32)
+        self.tap_kind = None           # zoom view: None (audio) / "if" / "mpx"
+        self._tap_buf = np.zeros(0, np.complex64)
+        self._tap_rate = 0
+        self._tap_mode = None
         self._afft_win = np.hanning(2048).astype(np.float32)
         self._ids = itertools.count(1)
         first = Vfo(next(self._ids), 99_100_000, Receiver(self.fs))
@@ -373,21 +377,23 @@ class Engine(QObject):
         self._do(lambda: self.audio_rec.start(path, AUDIO_RATE))
 
     def stop_audio_rec(self, callback=None):
-        def fn():
-            res = self.audio_rec.stop()
-            if callback and res:
-                callback(res)
-        self._do(fn)
+        self._do(lambda: self._stop_rec(self.audio_rec, callback))
 
-    def start_iq_rec(self, path):
-        self._do(lambda: self.iq_rec.start(path, self.fs))
+    def start_iq_rec(self, path, bits=16):
+        self._do(lambda: self.iq_rec.start(path, self.fs, bits=bits))
 
     def stop_iq_rec(self, callback=None):
-        def fn():
-            res = self.iq_rec.stop()
-            if callback and res:
+        self._do(lambda: self._stop_rec(self.iq_rec, callback))
+
+    @staticmethod
+    def _stop_rec(rec, callback):
+        """Close a recorder and report every file it wrote (long ones are split into parts)."""
+        res = rec.stop()
+        if callback:
+            for part in rec.take_parts():
+                callback(part)
+            if res:
                 callback(res)
-        self._do(fn)
 
     # ---------------------------------------------------------------- worker
     def _run(self):
@@ -451,6 +457,7 @@ class Engine(QObject):
                     continue
                 rx.squelch_db = noise_band_db + v.squelch_snr if v.squelch_snr > 0 else None
                 rx.offset = off
+                rx.tap = self.tap_kind if v.id == self.active else None
                 try:
                     audio, level = rx.process(iq)
                 except Exception as e:
@@ -470,6 +477,13 @@ class Engine(QObject):
                         v.decoder = None
                 if v.id == self.active:
                     self._afft_buf = np.concatenate((self._afft_buf, audio[:, 0]))[-4096:]
+                    tb = rx.tap_buf
+                    if rx.tap and tb is not None:
+                        rx.tap_buf = None
+                        if rx.tap_rate != self._tap_rate or (rx.mode, rx.tap) != self._tap_mode:
+                            self._tap_buf = np.zeros(0, np.complex64)
+                            self._tap_rate, self._tap_mode = rx.tap_rate, (rx.mode, rx.tap)
+                        self._tap_buf = np.concatenate((self._tap_buf, tb.astype(np.complex64)))[-8192:]
                 if not v.muted and v.volume > 0:
                     gl = min(1.0, 1.0 - v.pan) * v.volume
                     gr = min(1.0, 1.0 + v.pan) * v.volume
@@ -505,6 +519,34 @@ class Engine(QObject):
                 last_emit = now
                 self._emit(lin, nb, src)
 
+    def set_tap(self, kind):
+        """Zoom view source: None (audio spectrum), "if" (the tuned channel) or "mpx" (WFM baseband)."""
+        def fn():
+            self.tap_kind = kind
+            self._tap_buf = np.zeros(0, np.complex64)
+            self._tap_mode = None
+        self._do(fn)
+
+    def _tap_fft(self):
+        """Spectrum of the zoom tap: dict(kind, rate, khz, db, real) or None."""
+        b, rate = self._tap_buf, self._tap_rate
+        n = 4096 if rate > 100_000 else 2048
+        if self.tap_kind is None or len(b) < n or not rate:
+            return None
+        x = b[-n:]
+        if not hasattr(self, "_tap_win") or len(self._tap_win) != n:
+            self._tap_win = np.blackman(n).astype(np.float32)
+        real = self.tap_kind == "mpx"
+        if real:
+            F = np.fft.rfft(x.real * self._tap_win)
+            khz = np.fft.rfftfreq(n, 1 / rate) / 1e3
+        else:
+            F = np.fft.fftshift(np.fft.fft(x * self._tap_win))
+            khz = np.fft.fftshift(np.fft.fftfreq(n, 1 / rate)) / 1e3
+        g = np.sum(self._tap_win) / 2
+        db = (10 * np.log10(F.real ** 2 + F.imag ** 2 + 1e-20) - 20 * np.log10(g)).astype(np.float32)
+        return dict(kind=self.tap_kind, rate=rate, khz=khz.astype(np.float32), db=db, real=real)
+
     def _audio_fft(self):
         b = self._afft_buf
         if len(b) < 2048:
@@ -526,9 +568,11 @@ class Engine(QObject):
             lin=lin, enbw=self.spectrum.enbw, noise_bin=nb, center=self.center, fs=self.fs,
             vfo=a["freq"], level=a["level"], noise_db=getattr(act, "noise_db", -150.0), snr=a["snr"],
             sq_open=a["sq_open"], stereo=a["stereo"], mode=a["mode"], bw=a["bw"], rds=a["rds"],
-            ctcss=a["ctcss"], afft=self._audio_fft(),
+            ctcss=a["ctcss"], afft=self._audio_fft(), tapfft=self._tap_fft(),
             active=act.id, vfos=vfos, seq=self.seq, latency=self.audio.latency_ms,
             dropped=src.dropped, load=self.load, src_status=src.status(),
             rec_audio=self.audio_rec.seconds if self.audio_rec.active else None,
             rec_iq=self.iq_rec.seconds if self.iq_rec.active else None,
+            rec_iq_mb=self.iq_rec.total_bytes / 1e6 if self.iq_rec.active else 0.0,
+            rec_iq_part=self.iq_rec.part if self.iq_rec.active else 0,
         ))

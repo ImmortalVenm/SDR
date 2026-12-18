@@ -50,13 +50,26 @@ def _bm(group, mode, bw, items):
     return [Bookmark(n, f, mode, bw, group) for n, f in items]
 
 
+def frs_gmrs_channels():
+    """The 22 FRS/GMRS channels as (number, Hz, bandwidth). Since 2017 FRS and GMRS share all 22.
+    GMRS radios use 20 kHz (±5 kHz deviation) on 1–7 and 15–22, and 12.5 kHz on 8–14
+    (47 CFR 95.1773); FRS radios are 12.5 kHz throughout and still sound fine in 20 kHz."""
+    out = []
+    for n in range(1, 23):
+        if n <= 7:
+            f = 462.5625e6 + (n - 1) * 25e3
+        elif n <= 14:
+            f = 467.5625e6 + (n - 8) * 25e3
+        else:
+            f = 462.550e6 + (n - 15) * 25e3
+        out.append((n, f, 12.5e3 if 8 <= n <= 14 else 20e3))
+    return out
+
+
 def default_bookmarks():
     wx = [("NOAA WX1", 162.550e6), ("NOAA WX2", 162.400e6), ("NOAA WX3", 162.475e6),
           ("NOAA WX4", 162.425e6), ("NOAA WX5", 162.450e6), ("NOAA WX6", 162.500e6),
           ("NOAA WX7", 162.525e6)]
-    frs = [(f"FRS {i}", 462.5625e6 + (i - 1) * 25e3) for i in range(1, 8)]
-    frs += [(f"FRS {i}", 467.5625e6 + (i - 8) * 25e3) for i in range(8, 15)]
-    frs += [(f"FRS/GMRS {i}", 462.550e6 + (i - 15) * 25e3) for i in range(15, 23)]
     murs = [("MURS 1", 151.820e6), ("MURS 2", 151.880e6), ("MURS 3", 151.940e6),
             ("MURS 4", 154.570e6), ("MURS 5", 154.600e6)]
     bms = []
@@ -71,7 +84,7 @@ def default_bookmarks():
                                       ("ISS Voice Downlink", 145.800e6),
                                       ("1.25 m Calling", 223.500e6),
                                       ("70 cm National Simplex Calling", 446.000e6)])
-    bms += _bm("FRS/GMRS", "NFM", 12.5e3, frs)
+    bms += [Bookmark(f"FRS/GMRS {n}", f, "NFM", bw, "FRS/GMRS") for n, f, bw in frs_gmrs_channels()]
     bms += _bm("MURS", "NFM", 11e3, murs)
     return bms
 
@@ -104,7 +117,28 @@ def load_bookmarks(path=BOOKMARKS_PATH):
                                 squelch=d.get("squelch"), tone=d.get("tone")))
         except Exception:
             continue
-    return out
+    return migrate_frs_gmrs(out)
+
+
+def migrate_frs_gmrs(bms):
+    """Older versions named channels 1–14 "FRS n" and gave every channel 12.5 kHz, which clips
+    GMRS radios. Update those built-in entries (same name and frequency, untouched bandwidth)."""
+    chans = {round(f): (n, bw) for n, f, bw in frs_gmrs_channels()}
+    for b in bms:
+        hit = chans.get(round(b.freq))
+        if hit is None or b.group != "FRS/GMRS" or b.mode != "NFM" or abs(b.bw - 12.5e3) > 1:
+            continue
+        n, bw = hit
+        if b.name in (f"FRS {n}", f"FRS/GMRS {n}"):
+            b.name, b.bw = f"FRS/GMRS {n}", bw
+    return bms
+
+
+def bookmark_sort_key(b):
+    """Group, then channel number for numbered channels (FRS/GMRS 1…22, MURS 1…5), else frequency."""
+    import re
+    m = re.fullmatch(r"(FRS/GMRS|MURS|NOAA WX) ?(\d+)", b.name)
+    return (b.group.lower(), int(m.group(2)) if m else 10_000, b.freq)
 
 
 def save_bookmarks(bms, path=BOOKMARKS_PATH):
@@ -141,6 +175,7 @@ DEFAULT_SETTINGS = {
     "tone_filter": True,
     "rec_dir": DEFAULT_REC_DIR,
     "rec_gate": True,
+    "iq_bits": 16,
     "scan_threshold": 8.0,
     "scan_dwell_ms": 150,
     "scan_hang_s": 2.0,
@@ -152,6 +187,12 @@ DEFAULT_SETTINGS = {
 def load_settings():
     s = dict(DEFAULT_SETTINGS)
     s.update(_load_json(SETTINGS_PATH, {}))
+    # 1.8.0: GMRS radios need 20 kHz; update the remembered FRS/GMRS band bandwidth once
+    if not s.get("migrated_gmrs_bw"):
+        mem = (s.get("band_memory") or {}).get("FRS / GMRS")
+        if isinstance(mem, dict) and abs(float(mem.get("bw", 0)) - 12.5e3) < 1:
+            mem["bw"] = 20e3
+        s["migrated_gmrs_bw"] = True
     return s
 
 
