@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.8.1 — 2026-12-18
+**Fixed**
+- **The side panel was cut off on the right** at some window sizes, with a sideways scroll bar: a long sound-device name or other wide content made its pages wider than the panel. Pages now always fit the panel's width (long text wraps, long lists shorten; their drop-downs still open wide enough to read every entry).
+- **The window keeps its proportions at any size**, from a laptop to a 49-inch ultrawide: the side panel stays the same share of the width (25% unless you drag the divider, which is remembered), but never narrower than its row of tab names.
+- A window saved on a bigger or disconnected monitor now opens fully on screen.
+
+
 ## 1.8.0 — 2026-12-14
 **Added**
 - **Zoom panel** (below the spectrum, like SDR#'s Zoom FFT). Pick what it shows:
