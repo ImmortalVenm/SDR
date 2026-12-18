@@ -200,6 +200,7 @@ class MainWindow(QMainWindow):
             self.restoreGeometry(QByteArray.fromHex(self.s["geometry"].encode()))
         else:
             self.resize(1500, 920)
+        self._fit_to_screen()
         if self.s["source"] == "Simulator":
             QTimer.singleShot(200, self.start_radio)
         else:
@@ -435,6 +436,11 @@ class MainWindow(QMainWindow):
         split.setStretchFactor(0, 4)
         split.setStretchFactor(1, 1)
         split.setSizes([1100, 400])
+        # keep the side panel the same share of the width whatever the window size
+        self.hsplit = split
+        self._side_frac = float(self.s.get("side_frac") or 0.25)
+        split.splitterMoved.connect(self._side_moved)
+        self._fit_side_widgets()
         root.addWidget(split, 1)
 
         sb = QStatusBar()
@@ -1098,11 +1104,79 @@ class MainWindow(QMainWindow):
         return w
 
     def _scroll(self, w):
+        """Side-panel page that always fits the panel's width: no sideways scrolling, so nothing is
+        cut off on the right; long text wraps and wide lists shorten instead."""
         sa = QScrollArea()
+        w.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         sa.setWidget(w)
         sa.setWidgetResizable(True)
+        sa.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         sa.setFrameShape(QScrollArea.Shape.NoFrame)
         return sa
+
+    # ---------------------------------------------------------------- window sizing
+    def _fit_side_widgets(self):
+        """Lists in the side panel size to the panel, not to their longest entry (a sound device
+        name can be 70 characters); the drop-down still opens wide enough to read every entry."""
+        from PyQt6.QtWidgets import QComboBox
+        for cb in self.tabs.findChildren(QComboBox):
+            cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            cb.setMinimumContentsLength(6)
+            m = cb.model()
+            fit = (lambda c: lambda *_: c.view().setMinimumWidth(
+                max([c.fontMetrics().horizontalAdvance(c.itemText(i)) for i in range(c.count())] or [0]) + 40))(cb)
+            m.rowsInserted.connect(fit)
+            m.modelReset.connect(fit)
+            fit()
+
+    def _side_moved(self, *_):
+        sizes = self.hsplit.sizes()
+        tot = sum(sizes)
+        if tot > 0 and not getattr(self, "_applying_split", False):
+            self._side_frac = sizes[1] / tot
+
+    def _apply_side_frac(self):
+        sizes = self.hsplit.sizes()
+        tot = sum(sizes)
+        if tot <= 0:
+            return
+        tb = self.tabs.tabBar()          # never narrower than its row of tab names
+        tabs_w = sum(tb.tabRect(i).width() for i in range(tb.count())) + 12
+        side_min = max(self.tabs.minimumSizeHint().width(), self.tabs.minimumWidth(), tabs_w)
+        side = int(round(tot * self._side_frac))
+        side = max(side_min, min(side, int(tot * 0.5)))
+        self._applying_split = True
+        self.hsplit.setSizes([tot - side, side])
+        self._applying_split = False
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        if hasattr(self, "hsplit"):
+            self._apply_side_frac()
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        if hasattr(self, "hsplit"):
+            QTimer.singleShot(0, self._apply_side_frac)
+
+    def _fit_to_screen(self):
+        """A saved size from a bigger monitor (or a monitor that's gone) must not leave the
+        window hanging off the screen: shrink it to the screen and bring it back on."""
+        scr = self.screen() or QApplication.primaryScreen()
+        if scr is None or self.isMaximized() or self.isFullScreen():
+            return
+        av = scr.availableGeometry()
+        fr = self.frameGeometry()
+        extra_w, extra_h = fr.width() - self.width(), fr.height() - self.height()
+        w = min(self.width(), av.width() - extra_w)
+        h = min(self.height(), av.height() - extra_h)
+        if (w, h) != (self.width(), self.height()):
+            self.resize(w, h)
+        fr = self.frameGeometry()
+        x = min(max(fr.x(), av.x()), av.right() - fr.width() + 1)
+        y = min(max(fr.y(), av.y()), av.bottom() - fr.height() + 1)
+        if (x, y) != (fr.x(), fr.y()):
+            self.move(x, y)
 
     def _build_map_page(self):
         from PyQt6.QtWidgets import QToolButton
@@ -2007,7 +2081,7 @@ class MainWindow(QMainWindow):
                      for v in self.vfo_list.values()],
             scan_dwell_ms=self.scan_dwell.value(), scan_hang_s=self.scan_hang.value(),
             scan_autorec=self.scan_autorec.isChecked(),
-            geometry=bytes(self.saveGeometry().toHex()).decode(),
+            geometry=bytes(self.saveGeometry().toHex()).decode(), side_frac=round(self._side_frac, 4),
         )
         return s
 
