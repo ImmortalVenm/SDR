@@ -2,6 +2,8 @@
 
 A desktop receiver for RTL-SDR dongles (built for the Nooelec NESDR Mini / R820T). It runs on **Windows 10/11** and **Linux**, written in Python with PyQt6.
 
+**Download:** the latest Windows installer, Linux .deb and AppImage, and the user manual are on the [Releases page](https://github.com/ImmortalVenm/SDR/releases/latest).
+
 ## Features
 
 **Receiving**
