@@ -23,9 +23,8 @@
   </description>
   <launchable type="desktop-id">io.github.immortalvenm.skywave.desktop</launchable>
   <developer_name>James Trotter</developer_name>
-  <!-- the repository is private for now, so link the public profile; switch to
-       https://github.com/ImmortalVenm/skywave-sdr if it's ever made public -->
-  <url type="homepage">https://github.com/ImmortalVenm</url>
+  <url type="homepage">https://github.com/ImmortalVenm/SDR</url>
+  <url type="bugtracker">https://github.com/ImmortalVenm/SDR/issues</url>
   <categories>
     <category>HamRadio</category>
     <category>Audio</category>
