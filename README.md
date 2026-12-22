@@ -58,13 +58,13 @@ A desktop receiver for RTL-SDR dongles (built for the Nooelec NESDR Mini / R820T
 
 ### Ubuntu / Debian — .deb
 ```bash
-sudo apt install ./skywave-sdr_1.8.1-1_amd64.deb
+sudo apt install ./skywave-sdr_1.8.2-1_amd64.deb
 ```
 This installs the app to `/opt/skywave-sdr`, adds a menu entry and the `skywave` command, adds a **udev rule** so you don't need root to use the dongle, and blacklists the DVB-T TV driver.
 
 ### Any Linux — AppImage
 ```bash
-chmod +x SkywaveSDR-1.8.1-x86_64.AppImage && ./SkywaveSDR-1.8.1-x86_64.AppImage
+chmod +x SkywaveSDR-1.8.2-x86_64.AppImage && ./SkywaveSDR-1.8.2-x86_64.AppImage
 ```
 An AppImage can't install udev rules. Either install the `rtl-sdr` package (it ships them) or use the .deb.
 

@@ -2598,6 +2598,9 @@ class MainWindow(QMainWindow):
 
     # ================================================================ frames
     def _frame_in(self, fr):
+        # the scanner sees every frame, even when the display drops some to keep up, so a short
+        # dwell on a busy or slow PC still gets enough looks at each window
+        self.scanner.on_frame(fr)
         if self._pending_frame is not None:
             self.frames_dropped = getattr(self, "frames_dropped", 0) + 1
         self._pending_frame = fr
@@ -2644,7 +2647,6 @@ class MainWindow(QMainWindow):
                 parts.append(f"IQ {fr['rec_iq']:.0f}s · {fr.get('rec_iq_mb', 0):.0f} MB"
                              + (f" · file {part}" if part > 1 else ""))
             self.rec_info.setText("Recording: " + ", ".join(parts))
-        self.scanner.on_frame(fr)
         if self.scanner.hit and self.hit_table.rowCount():
             h = self.scanner.hit
             self.hit_table.item(0, 4).setText(f"{h.peak_snr:.0f} dB")

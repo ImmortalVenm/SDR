@@ -8,6 +8,7 @@ covers ~96 airband channels per window, so a sweep of 118-137 MHz takes ~8 hops.
 from __future__ import annotations
 
 import time
+from bisect import bisect_left
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -61,6 +62,7 @@ class Scanner:
         self.on_hit_end = None
         self.on_status = None
         self.windows = []
+        self._by_freq = []
         self.wi = 0
         self.state = "idle"
         self.cur = None
@@ -107,6 +109,8 @@ class Scanner:
 
     def start(self, channels, fs):
         self.windows = self.plan(channels, fs)
+        self._by_freq = [(c.freq, w_i, c_i) for w_i, w in enumerate(self.windows)
+                         for c_i, c in enumerate(w.channels)]      # already sorted by frequency
         if not self.windows:
             self._status("Nothing to scan")
             return False
@@ -209,6 +213,10 @@ class Scanner:
         """After a stop: keep searching the channels above it in this window; the window is
         left after one quiet dwell (or straight away at the top)."""
         w = self.windows[self.wi]
+        # with small steps the next channels up are still inside the signal just heard: pass them
+        while self.cur is not None and self._last_idx + 1 < len(w.channels) \
+                and w.channels[self._last_idx + 1].freq - self.cur.freq < self.cur.bw * 0.9:
+            self._last_idx += 1
         if self._last_idx >= len(w.channels) - 1:
             if len(self.windows) > 1:
                 self._next_window()
@@ -217,6 +225,32 @@ class Scanner:
             self.sweeps += 1
         self.state = "search"
         self._t_search = now
+
+    def _signal_channel(self, fr, ch):
+        """(window index, channel index) of the scan channel nearest the middle of the signal on ch.
+
+        A signal is wider than a small channel step (a 2 m FM signal covers three or more 5 kHz
+        channels), so the first channel over the threshold going up is usually one just below the
+        real one. Follow the centre of energy to the middle of the signal instead."""
+        lin, fs, n = fr["lin"], fr["fs"], len(fr["lin"])
+        base, binw = fr["center"] - fs / 2, fs / n
+        f = ch.freq
+        for _ in range(10):
+            a = max(int(np.ceil((f - ch.bw / 2 - base) / binw)), 0)
+            b = min(int((f + ch.bw / 2 - base) / binw) + 1, n)
+            p = np.clip(lin[a:b] - 2 * fr["noise_bin"], 0, None)
+            total = float(p.sum())
+            if total <= 0:
+                break
+            f_new = base + float(np.dot(p, np.arange(a, b))) / total * binw
+            if abs(f_new - ch.freq) > ch.bw * 1.5:     # walked off to some other signal
+                break
+            moved, f = abs(f_new - f), f_new
+            if moved < binw / 4:
+                break
+        i = bisect_left(self._by_freq, (f,))
+        near = min(self._by_freq[max(i - 1, 0):i + 1], key=lambda x: abs(x[0] - f))
+        return near[1], near[2]
 
     # ------------------------------------------------------------------
     def _status(self, s):
@@ -299,7 +333,13 @@ class Scanner:
                                     mirror, ch.bw * self.passband_ratio)
                     if m - s > self.image_reject_db:
                         continue
-                best, best_snr, best_i = ch, s, i
+                w_i, c_i = self._signal_channel(fr, ch)
+                if w_i != self.wi or c_i <= self._last_idx:
+                    continue                  # the edge of a signal in the next window, or of the last one
+                if round(w.channels[c_i].freq) in self.lockouts:
+                    continue                  # the edge of a locked-out signal
+                best, best_i = w.channels[c_i], c_i
+                best_snr = max(s, snr_of(best))
                 break
             if best is not None:
                 self.state = "hold"
