@@ -5,6 +5,7 @@
 - **The scanner stopped 5–10 kHz below the station on 2 m**, so voices sounded rough. An FM signal is wider than the 5 kHz scan step, and the scan stopped on the first channel at the signal's edge. It now stops on the channel in the middle of the signal. This also fixes FRS/GMRS and Shortwave 31 m, and 70 cm on very strong signals.
 - **Skip and Lock out needed several presses on 2 m**, because the next channel up was still the same station. One press is now enough.
 - A strong station at the seam between two slices of the sweep is no longer at risk of being reported on a channel beside it.
+- **The scanner now sees every spectrum update**, not only the ones the display has time to draw, so on a busy or slow PC it still gets its full look at each part of the band before moving on.
 
 **Changed**
 - **70 cm scan preset** uses 5 kHz steps instead of 12.5 kHz, so channels such as 445.240 are tuned exactly.

@@ -11,6 +11,7 @@ Skywave SDR is a receive-only SDR program for RTL-SDR dongles on Windows and Lin
 ## What's fixed in 1.8.2
 - **The scanner stops on the right channel on 2 m.** It used to stop 5–10 kHz below the station, which made voices rough. FRS/GMRS, Shortwave 31 m and very strong 70 cm signals had the same fault and are fixed too.
 - **Skip and Lock out take one press** instead of up to five.
+- **The scanner keeps up on busy PCs:** it looks at every spectrum update, not just the ones drawn on screen.
 - **The 70 cm preset scans in 5 kHz steps**, so channels such as 445.240 are tuned exactly.
 
 1.8.2 includes everything in 1.8.1. Settings and bookmarks are kept.
