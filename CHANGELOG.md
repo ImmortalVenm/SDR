@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.9.0 — 2026-12-23
+**Added**
+- **Overload warning.** A very strong signal, such as a handheld transmitting right next to the antenna, swamps the dongle and makes phantom signals appear on other frequencies. Skywave now spots this (too many samples at the limit of the dongle's 8-bit converter) and:
+  - shows a warning in the bar under the controls, with a **Lower RF gain** button (switches to manual gain at about 20 dB, or about 10 dB lower if it's already manual);
+  - adds "⚠ OVERLOAD" to the status line;
+  - stops the scanner from stopping on anything while it lasts, so it can't stop on a phantom.
+- **D-STAR decoder** (Decoder → D-STAR). Shows the callsigns from each transmission (from, to, repeaters), its 20-character text message and its GPS position (D-PRS or NMEA). D-PRS positions appear on the APRS Map. Each transmission is one row in the new D-STAR list on the Decode tab, and is logged to `dstar.log`. Voice isn't played: it uses the AMBE codec, which Skywave doesn't include.
+- **My callsigns** (Decode tab). Your own calls are shown in gold on the APRS Map and in bold gold in the packet and D-STAR lists. -SSIDs and D-STAR modules count too, so KN6GWB matches KN6GWB-9 and "KN6GWB B".
+- **UTC clock** at the right of the status bar, with the date and local time in its tooltip.
+- **Report a bug…** (Radio tab, next to About). Makes a plain-text report of your setup and the last 80 log lines to copy or save and paste into a GitHub issue. Nothing is sent automatically, and your home location, callsigns and network addresses are left out.
+- **Use the scan step for tuning** (Scanner tab, off by default). When on, starting a scan sets the tuning step to the scan's step and keeps it after you stop. This is how the SDR# scanner plugin treats it: the scan step and the tuning step are separate unless you ask.
+
+**Changed**
+- **2 m and 70 cm FM use 16 kHz bandwidth** instead of 12.5 kHz: band buttons, scan presets and the default Ham bookmarks. Ham FM uses 5 kHz deviation, about 16 kHz wide, so 12.5 kHz clipped loud voices. If the 2 m or 70 cm band button remembered 12.5 kHz, it moves to 16 kHz once. Bookmarks you already have and any width you chose yourself are left alone.
+
+**Notes**
+- The scanner's **Passband** setting (Scanner tab, default 60%) already does what SDR++ calls "passband ratio": only the middle of each channel is checked for a signal.
+
+
 ## 1.8.2 — 2026-12-21
 **Fixed**
 - **The scanner stopped 5–10 kHz below the station on 2 m**, so voices sounded rough. An FM signal is wider than the 5 kHz scan step, and the scan stopped on the first channel at the signal's edge. It now stops on the channel in the middle of the signal. This also fixes FRS/GMRS and Shortwave 31 m, and 70 cm on very strong signals.

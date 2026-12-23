@@ -35,6 +35,8 @@ A desktop receiver for RTL-SDR dongles (built for the Nooelec NESDR Mini / R820T
 
 **Decoding and integration**
 - **APRS / AX.25 packet decoder** (1200 baud) that understands Mic-E, compressed and plain positions, objects and weather. Put a VFO on 144.390 MHz and choose *Decoder → APRS*.
+- **D-STAR decoder**: callsigns, the 20-character text message and GPS position of each D-STAR transmission (no voice: D-STAR voice uses the AMBE codec, which isn't included). D-PRS positions go on the APRS Map.
+- **Overload warning** with a one-click **Lower RF gain**, and a scanner that ignores the phantom signals an overloaded dongle shows.
 - **APRS Map** (Ctrl+M): stations drawn by type on OpenStreetMap, with tracks for moving stations, your home location with range rings, distance and bearing, click-for-details, and a filterable station list. The map cache works offline, and stations are kept between sessions.
 - **UDP audio streaming** compatible with Gqrx, for multimon-ng (POCSAG pagers, EAS), direwolf, dsd and similar decoders.
 - **rigctl server** (Hamlib NET rigctl, port 4532), which works with gpredict satellite Doppler tracking, WSJT-X and fldigi.
@@ -143,6 +145,8 @@ skywave/            the application package (python -m skywave)
   rds.py            RDS/RBDS decoder (+ encoder for the simulator)
   packet.py         AFSK1200 / AX.25 decoder (+ encoder)
   aprs.py           APRS parsing: Mic-E, compressed, objects, weather (+ encoders)
+  dstar.py          D-STAR header, slow-data text and GPS decoder (+ encoder for tests)
+  bugreport.py      "Report a bug…" text and dialog
   aprsdb.py         station database, tracks, persistence
   mapview.py        OpenStreetMap tile map widget
   player.py         plays audio recordings
