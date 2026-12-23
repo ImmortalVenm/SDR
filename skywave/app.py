@@ -20,7 +20,7 @@ from PyQt6.QtWidgets import (
 )
 
 from . import logsetup, store
-from .aprs import compass
+from .aprs import compass, is_mine, parse_callsigns
 from .aprsdb import StationDB
 from .audio import list_output_devices
 from .audioproc import CTCSS_TONES, NR_LEVELS
@@ -31,6 +31,7 @@ from .scheduler import REPEATS, ScheduleEntry
 from .version import __version__
 from .bandplan import BAND_SELECT, HF_BAND_NAMES, SCAN_PRESETS, band_at, select_band_at
 from .dsp import MODE_DEFAULTS, MODES, SAMPLE_RATES
+from .dstar import DECODER_NAME as DSTAR_DECODER
 from .engine import Engine
 from .recorder import audio_filename, iq_filename
 from .rigctl import RigctlServer
@@ -44,7 +45,7 @@ from .widgets import FreqDisplay, KHzSpin, Led, SignalMeter, TuneKnob, fmt_freq,
 SOURCES = ["Simulator", "RTL-SDR (USB)", "rtl_tcp (network)", "IQ file"]
 pg_color = QColor
 RESOURCES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "resources")
-DECODERS = ["None", "APRS / AX.25 (1200 baud)", "Weather alerts (SAME)"]
+DECODERS = ["None", "APRS / AX.25 (1200 baud)", "Weather alerts (SAME)", DSTAR_DECODER]
 SAME_LOG = os.path.join(store.HOME, "weather_alerts.csv")
 log = logging.getLogger("skywave.app")
 STEPS = [10, 50, 100, 500, 1_000, 2_500, 5_000, 6_250, 8_330, 10_000, 12_500, 15_000, 25_000,
@@ -452,6 +453,13 @@ class MainWindow(QMainWindow):
         from PyQt6.QtWidgets import QSizePolicy
         self.stat_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         sb.addPermanentWidget(self.stat_lbl)
+        # UTC clock (what logbooks, nets and APRS use); local time in the tooltip
+        self.utc_lbl = QLabel()
+        self.utc_lbl.setObjectName("utc")
+        sb.addPermanentWidget(self.utc_lbl)
+        self._clock = QTimer(self, interval=1000, timeout=self._tick_clock)
+        self._clock.start()
+        self._tick_clock()
 
         # shortcuts
         QShortcut(QKeySequence("Ctrl+D"), self, activated=self.bookmark_current)
@@ -937,6 +945,10 @@ class MainWindow(QMainWindow):
         og.addWidget(QLabel("Passband"), 1, 2)
         og.addWidget(self.scan_ratio, 1, 3)
         og.addWidget(self.scan_autorec, 2, 0, 1, 4)
+        self.scan_tune_step = QCheckBox("Use the scan step for tuning")
+        self.scan_tune_step.setToolTip("When scanning starts, set the tuning step (top row) to the scan's Step,\n"
+                                       "and keep it after you stop. Off: your tuning step is never changed.")
+        og.addWidget(self.scan_tune_step, 3, 0, 1, 4)
         v.addWidget(opt)
 
         h = QHBoxLayout()
@@ -1434,6 +1446,16 @@ class MainWindow(QMainWindow):
         w = QWidget()
         v = QVBoxLayout(w)
         v.addWidget(self._build_alerts_group())
+        mc = QHBoxLayout()
+        mc.addWidget(QLabel("My callsigns"))
+        self.my_calls_edit = QLineEdit()
+        self.my_calls_edit.setPlaceholderText("e.g. KN6GWB, WSLN761 — shown in gold on the map and in the lists")
+        self.my_calls_edit.setToolTip("Your own calls, separated by commas. -SSIDs and D-STAR modules count too\n"
+                                      "(KN6GWB matches KN6GWB-9 and KN6GWB B).")
+        self.my_calls_edit.editingFinished.connect(self._set_my_calls)
+        mc.addWidget(self.my_calls_edit, 1)
+        v.addLayout(mc)
+        v.addWidget(self._build_dstar_group())
         hint = QLabel("APRS: set a VFO's Decoder (toolbar) to APRS, e.g. on 144.390 MHz NFM. Add a second VFO to "
                       "decode in the background while you listen elsewhere.")
         hint.setWordWrap(True)
@@ -1468,6 +1490,108 @@ class MainWindow(QMainWindow):
         tip.setObjectName("dim")
         v.addWidget(tip)
         return w
+
+    # ---------------------------------------------------------------- D-STAR
+    def _build_dstar_group(self):
+        g = QGroupBox("D-STAR — callsigns, text message and GPS (no voice)")
+        v = QVBoxLayout(g)
+        hint = QLabel("Set a VFO's Decoder to D-STAR and tune a D-STAR simplex, repeater or hotspot frequency "
+                      "(NFM). Voice can't be played: D-STAR voice uses the AMBE codec, which Skywave doesn't include.")
+        hint.setWordWrap(True)
+        hint.setObjectName("dim")
+        v.addWidget(hint)
+        self.dstar_table = QTableWidget(0, 6)
+        self.dstar_table.setHorizontalHeaderLabels(["Time", "From", "To", "Via", "Message", "GPS"])
+        hh = self.dstar_table.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self.dstar_table.verticalHeader().setVisible(False)
+        self.dstar_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.dstar_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.dstar_table.setMinimumHeight(90)
+        self.dstar_table.setMaximumHeight(170)
+        self.dstar_table.cellDoubleClicked.connect(self._dstar_show_on_map)
+        v.addWidget(self.dstar_table)
+        self.dstar_calls = []                     # newest first, one per transmission
+        return g
+
+    def _set_my_calls(self):
+        self.my_calls = parse_callsigns(self.my_calls_edit.text())
+        if hasattr(self, "map"):
+            self.map.mine = self.my_calls
+            self.map.update()
+
+    def _mark_mine(self, table, row, call):
+        if not is_mine(call, getattr(self, "my_calls", set())):
+            return
+        for c in range(table.columnCount()):
+            it = table.item(row, c)
+            if it is not None:
+                f = it.font()
+                f.setBold(True)
+                it.setFont(f)
+                it.setForeground(QColor("#ffc400"))
+
+    def _on_dstar(self, vid, ev):
+        """One row per transmission: the header makes it, text and GPS fill it in."""
+        key = (vid, ev.get("started"))
+        row = next((i for i, c in enumerate(self.dstar_calls) if c["key"] == key), None)
+        if row is None:
+            if ev["event"] == "end" and not (ev.get("my") or ev.get("text")):
+                return
+            self.dstar_calls.insert(0, dict(key=key, my="", text="", gps="", lat=None, lon=None))
+            self.dstar_table.insertRow(0)
+            for c in range(6):
+                self.dstar_table.setItem(0, c, QTableWidgetItem(""))
+            self.dstar_table.item(0, 0).setText(time.strftime("%H:%M:%S", time.localtime(ev["time"])))
+            row = 0
+            if self.dstar_table.rowCount() > 1000:
+                self.dstar_table.removeRow(self.dstar_table.rowCount() - 1)
+                self.dstar_calls.pop()
+        c = self.dstar_calls[row]
+        t = self.dstar_table
+        if ev.get("my"):
+            c["my"] = ev["my"]
+            t.item(row, 1).setText(ev["my"] + (f" / {ev['my2']}" if ev.get("my2") else ""))
+            t.item(row, 2).setText(ev.get("ur", ""))
+            via = " → ".join(x for x in (ev.get("rpt1"), ev.get("rpt2")) if x and x != "DIRECT")
+            t.item(row, 3).setText(via or "direct")
+        if ev.get("text"):
+            c["text"] = ev["text"]
+            t.item(row, 4).setText(ev["text"])
+        if ev["event"] == "gps":
+            c["gps"] = ev.get("gps", "")
+            if ev.get("lat") is not None:
+                c["lat"], c["lon"] = ev["lat"], ev["lon"]
+                t.item(row, 5).setText(f"{ev['lat']:.4f}, {ev['lon']:.4f}")
+            else:
+                t.item(row, 5).setText(c["gps"][:40])
+            t.item(row, 5).setToolTip(c["gps"])
+        self._mark_mine(t, row, c["my"])
+        if ev["event"] in ("header", "text"):
+            msg = f"D-STAR {c['my'] or '?'}"
+            if ev.get("ur"):
+                msg += f" → {ev['ur']}"
+            if c["text"]:
+                msg += f": {c['text']}"
+            self.statusBar().showMessage(msg, 6000)
+        if ev["event"] in ("header", "text", "gps"):
+            try:
+                log_path = os.path.join(store.HOME, "dstar.log")
+                if os.path.exists(log_path) and os.path.getsize(log_path) > 5_000_000:
+                    os.replace(log_path, log_path + ".1")
+                with open(log_path, "a", encoding="utf-8") as fh:
+                    fh.write(time.strftime("%Y-%m-%d %H:%M:%S ") + f"{ev['event']:6s} MY={ev.get('my', '')}"
+                             f"/{ev.get('my2', '')} UR={ev.get('ur', '')} RPT1={ev.get('rpt1', '')} "
+                             f"RPT2={ev.get('rpt2', '')} TEXT={ev.get('text', '')!r}"
+                             + (f" GPS={ev.get('gps', '')!r}" if ev["event"] == "gps" else "") + "\n")
+            except OSError:
+                pass
+
+    def _dstar_show_on_map(self, row, col):
+        c = self.dstar_calls[row]
+        if not c["my"] or not self.show_station(c["my"].split()[0]):
+            self.statusBar().showMessage("No D-PRS position from this station yet", 4000)
 
     # ---------------------------------------------------------------- weather alerts (SAME)
     def _build_alerts_group(self):
@@ -1543,6 +1667,10 @@ class MainWindow(QMainWindow):
         if not self.engine.audio.available:
             return ("dev", "⚠ No sound device is open — pick one in Radio → Audio output.", "Open Radio tab",
                     lambda: self._show_side_tab("Radio"))
+        if time.monotonic() - getattr(self, "_ovl_t", -1e9) < 3.0:
+            return ("overload", "⚠ Overload: a very strong signal (a radio right next to the antenna?) is "
+                    "swamping the dongle — phantom signals appear. Lower the RF gain or move the radio away.",
+                    "Lower RF gain", self._lower_gain)
         if self.mute_btn.isChecked():
             return ("mute", "🔇 All sound is muted. (The M key turns Mute on and off.)", "Unmute",
                     lambda: self.mute_btn.setChecked(False))
@@ -1581,7 +1709,7 @@ class MainWindow(QMainWindow):
         self._hint_key, self._hint_fix = key, fix
         self.hint_lbl.setText(text)
         self.hint_btn.setText(btn)
-        self.hint_bar.setProperty("warn", "true" if key in ("mute", "vfomute", "vol", "tone", "dev") else "false")
+        self.hint_bar.setProperty("warn", "true" if key in ("mute", "vfomute", "vol", "tone", "dev", "overload") else "false")
         self.hint_bar.style().unpolish(self.hint_bar)
         self.hint_bar.style().polish(self.hint_bar)
         self.hint_bar.show()
@@ -1913,7 +2041,11 @@ class MainWindow(QMainWindow):
         about.clicked.connect(self._about)
         logs = QPushButton("Open settings/log folder")
         logs.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(store.HOME)))
+        bug = QPushButton("Report a bug…")
+        bug.setToolTip("Make a report of your setup and the recent log to paste into a GitHub issue")
+        bug.clicked.connect(self._bug_report)
         ab.addWidget(about)
+        ab.addWidget(bug)
         ab.addWidget(logs)
         ab.addStretch(1)
         v.addLayout(ab)
@@ -1981,6 +2113,9 @@ class MainWindow(QMainWindow):
         self.scan_hang.setValue(float(s["scan_hang_s"]))
         self.scan_autorec.setChecked(bool(s["scan_autorec"]))
         self.scan_ratio.setValue(int(s.get("scan_ratio", 60)))
+        self.scan_tune_step.setChecked(bool(s.get("scan_tune_step", False)))
+        self.my_calls_edit.setText(s.get("my_callsigns", ""))
+        self._set_my_calls()
         self.nb_combo.setCurrentIndex(int(s.get("nb_level", 0)))
         self.rds_cb.setChecked(bool(s.get("rds", True)))
         self.rig_host.setText(s.get("rig_host", "127.0.0.1"))
@@ -2080,7 +2215,8 @@ class MainWindow(QMainWindow):
             vfo_dsp=[dict(agc=v.agc, nr=v.nr, anf=v.anf, tone=v.tone, decoder=v.decoder)
                      for v in self.vfo_list.values()],
             scan_dwell_ms=self.scan_dwell.value(), scan_hang_s=self.scan_hang.value(),
-            scan_autorec=self.scan_autorec.isChecked(),
+            scan_autorec=self.scan_autorec.isChecked(), scan_tune_step=self.scan_tune_step.isChecked(),
+            my_callsigns=self.my_calls_edit.text().strip(),
             geometry=bytes(self.saveGeometry().toHex()).decode(), side_frac=round(self._side_frac, 4),
         )
         return s
@@ -2213,6 +2349,20 @@ class MainWindow(QMainWindow):
         self.gain_lbl.setText("auto" if g is None else f"{g:.1f} dB")
         self.meter.rf_gain = 40.0 if g is None else float(g)
         self.engine.set_gain(g)
+
+    def _lower_gain(self):
+        """Hint-bar fix for overload: manual gain, about 10 dB lower (20 dB if it was on auto)."""
+        gains = getattr(self, "_gains", R820T_GAINS)
+        if self.gain_auto.isChecked():
+            self.gain_auto.setChecked(False)
+            idx = min(range(len(gains)), key=lambda k: abs(gains[k] - 20.0))
+        else:
+            cur = gains[min(self.gain_slider.value(), len(gains) - 1)]
+            idx = max([k for k in range(len(gains)) if gains[k] <= cur - 10] or [0])
+        self.gain_slider.setValue(idx)
+        self._gain_changed()
+        self._ovl_t = -1e9                       # give the new gain a chance before warning again
+        self.statusBar().showMessage(f"RF gain lowered to {gains[idx]:.1f} dB", 5000)
 
     def _vol_changed(self, v):
         self.engine.audio.volume = (v / 100.0) ** 2 * 1.5
@@ -2601,6 +2751,8 @@ class MainWindow(QMainWindow):
         # the scanner sees every frame, even when the display drops some to keep up, so a short
         # dwell on a busy or slow PC still gets enough looks at each window
         self.scanner.on_frame(fr)
+        if fr.get("overload"):
+            self._ovl_t = time.monotonic()
         if self._pending_frame is not None:
             self.frames_dropped = getattr(self, "frames_dropped", 0) + 1
         self._pending_frame = fr
@@ -2665,6 +2817,7 @@ class MainWindow(QMainWindow):
                 f"DSP {fr['load']*100:.0f}% · audio buffer {fr['latency']:.0f} ms"
                 + (f" · {fr['src_status']}" if fr.get("src_status") else "")
                 + (f" · dropped {fr['dropped']}" if fr["dropped"] else "")
+                + (" · ⚠ OVERLOAD" if fr.get("overload") else "")
                 + ("" if self.engine.audio.available else " · ⚠ no audio output (Radio tab)"))
 
     # ================================================================ bookmarks
@@ -2865,6 +3018,9 @@ class MainWindow(QMainWindow):
         self.scanner.passband_ratio = self.scan_ratio.value() / 100
         self.scanner.dwell = self.scan_dwell.value() / 1000
         self.scanner.hang = self.scan_hang.value()
+        if self.scan_tune_step.isChecked() and self.scan_range_rb.isChecked():
+            m = self.scan_mode.currentText()
+            self.step[m] = int(round(self.scan_step.value() * 1e3))
         self.scanner.start(chans, self.engine.fs)
         self._update_scan_btn()
 
@@ -3006,6 +3162,8 @@ class MainWindow(QMainWindow):
     def _on_packet(self, vid, pkt):
         if pkt.get("type") == "same":
             return self._on_same(vid, pkt)
+        if pkt.get("type") == "dstar":
+            return self._on_dstar(vid, pkt)
         self.packets.insert(0, pkt)
         t = self.pkt_table
         t.insertRow(0)
@@ -3017,6 +3175,7 @@ class MainWindow(QMainWindow):
             it = QTableWidgetItem(val)
             it.setToolTip(pkt["tnc2"])
             t.setItem(0, c, it)
+        self._mark_mine(t, 0, pkt["src"])
         if t.rowCount() > 5000:
             t.removeRow(t.rowCount() - 1)
             self.packets.pop()
@@ -3029,7 +3188,8 @@ class MainWindow(QMainWindow):
         if pkt.get("lat") is not None:
             desc += f" at {pkt['lat']:.4f}, {pkt['lon']:.4f}"
         desc += (" — " + pkt["comment"][:50]) if pkt.get("comment") else ""
-        self.statusBar().showMessage(f"APRS {pkt.get('name') or pkt['src']}: {desc}" + (f"  ({vu.name})" if vu else ""), 5000)
+        via = "D-PRS" if pkt.get("via") == "D-PRS" else "APRS"
+        self.statusBar().showMessage(f"{via} {pkt.get('name') or pkt['src']}: {desc}" + (f"  ({vu.name})" if vu else ""), 5000)
         try:
             log_path = os.path.join(store.HOME, "packets.log")
             if os.path.exists(log_path) and os.path.getsize(log_path) > 5_000_000:
@@ -3093,6 +3253,16 @@ class MainWindow(QMainWindow):
         if ok:
             self.meter.cal_k = val - cur + self.meter.rf_gain
             self.meter_mode.setCurrentIndex(1)
+
+    def _bug_report(self):
+        from .bugreport import BugReportDialog
+        BugReportDialog(self).exec()
+
+    def _tick_clock(self):
+        now = dt.datetime.now(dt.timezone.utc)
+        self.utc_lbl.setText(now.strftime("%H:%M:%S UTC"))
+        self.utc_lbl.setToolTip(now.strftime("%a %d %b %Y (UTC)") + "\nLocal: "
+                                + now.astimezone().strftime("%a %d %b %H:%M:%S %Z"))
 
     def _about(self):
         QMessageBox.about(self, "About Skywave SDR",
@@ -3434,6 +3604,7 @@ class ScheduleDialog(QDialog):
 STYLE = """
 QWidget { background: #0f151b; color: #d5e1ea; font-size: 10pt; }
 QLabel#dim { color: #7f93a3; }
+QLabel#utc { color: #9fd3ff; font-family: monospace; padding: 0 6px; }
 QGroupBox { border: 1px solid #22303c; border-radius: 6px; margin-top: 10px; padding-top: 6px; }
 QGroupBox::title { subcontrol-origin: margin; left: 8px; color: #8fb3c9; }
 QPushButton { background: #18222b; border: 1px solid #2a3a46; border-radius: 5px; padding: 5px 9px; }

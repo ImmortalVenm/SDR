@@ -16,8 +16,14 @@ from PyQt6.QtCore import QObject, pyqtSignal
 
 from .audio import AudioSink
 from .dsp import AUDIO_RATE, Receiver, Spectrum
+from .dstar import DECODER_NAME as DSTAR_DECODER
 from .recorder import WavRecorder
 from .sources import SourceWarning
+
+# An 8-bit RTL-SDR sample reads 0 or 255 (±0.99) when a signal is too strong for the ADC.
+# Overload = more than 1 sample in 1000 at the limit (a few clipped peaks are harmless).
+CLIP_LEVEL = 0.98
+OVERLOAD_SHARE = 1e-3
 
 log = logging.getLogger("skywave.engine")
 
@@ -91,6 +97,7 @@ class Engine(QObject):
         self.seq = 0
         self.fps = 30
         self.load = 0.0
+        self._clip = 0.0                  # share of clipped samples since the last frame
         self.audio_rec = WavRecorder()
         self.iq_rec = WavRecorder()
         self.rec_gate = True
@@ -239,6 +246,9 @@ class Engine(QObject):
             elif kind == "Weather alerts (SAME)":
                 from .same import SameDecoder
                 v.decoder = SameDecoder()
+            elif kind == DSTAR_DECODER:
+                from .dstar import DStarDecoder
+                v.decoder = DStarDecoder()
             else:
                 v.decoder = None
         self._do(fn)
@@ -435,6 +445,12 @@ class Engine(QObject):
                     self.spectrum.reset()
                 continue
             t0 = time.thread_time()  # CPU time of this thread, not GIL waits
+            # overload check before the DC is taken out: share of samples at the ADC's limits
+            # (every 4th sample is plenty and keeps the cost down)
+            sub = iq[::4]
+            if len(sub):
+                pk = np.maximum(np.abs(sub.real), np.abs(sub.imag))
+                self._clip = max(self._clip, float(np.count_nonzero(pk > CLIP_LEVEL)) / len(sub))
             iq = iq - iq.mean()  # DC offset removal (kills the RTL centre spike's DC part)
             if self.iq_rec.active:
                 self.iq_rec.write_iq(iq)
@@ -468,7 +484,8 @@ class Engine(QObject):
                 v.snr = level - noise_band_db
                 if v.decoder is not None and len(rx.last_raw) and rx.mode == "NFM":
                     try:
-                        for pkt in v.decoder.process(rx.last_raw):
+                        data = rx.last_disc if getattr(v.decoder, "raw_disc", False) else rx.last_raw
+                        for pkt in v.decoder.process(data):
                             pkt["freq"] = v.freq
                             self.packet.emit(v.id, pkt)
                     except Exception as e:
@@ -575,4 +592,6 @@ class Engine(QObject):
             rec_iq=self.iq_rec.seconds if self.iq_rec.active else None,
             rec_iq_mb=self.iq_rec.total_bytes / 1e6 if self.iq_rec.active else 0.0,
             rec_iq_part=self.iq_rec.part if self.iq_rec.active else 0,
+            clip=self._clip, overload=self._clip > OVERLOAD_SHARE,
         ))
+        self._clip = 0.0

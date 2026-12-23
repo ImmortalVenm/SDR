@@ -202,6 +202,7 @@ class Receiver:
         self.tap_buf = None
         self.tap_rate = 0
         self.last_raw = np.zeros(0, np.float32)  # demodulated mono audio before NR/squelch (for decoders)
+        self.last_disc = np.zeros(0, np.float32) # NFM discriminator output before any audio filter
         from .audioproc import AudioProcessor, CtcssDetector
         self.aproc = AudioProcessor()
         self.ctcss = CtcssDetector()
@@ -342,6 +343,7 @@ class Receiver:
             m = self.mode
             if m == "NFM":
                 a = self.disc(x) * np.float32(self.nfm_scale) * 0.5
+                self.last_disc = a                 # unfiltered, for data decoders (D-STAR)
                 self.ctcss_tone = self.ctcss(a)
             elif m == "AM":
                 a = np.abs(x).astype(np.float32)

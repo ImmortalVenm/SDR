@@ -80,6 +80,7 @@ class TileMap(QWidget):
         self.show_tracks = True
         self.show_labels = True
         self.show_rings = True
+        self.mine = set()             # your own callsigns (base calls): drawn with a gold ring
         self.dim = 80                 # 0..200 darkening over the tiles (dark UI)
         self.online = True
         self._drag = None
@@ -391,7 +392,12 @@ class TileMap(QWidget):
             p.setPen(QPen(QColor(255, 255, 255, a), 1))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawEllipse(QPointF(x, y), r + 3, r + 3)
-        if self.show_labels and (self.zoom >= 8 or sel):
+        mine = self._is_mine(st)
+        if mine:
+            p.setPen(QPen(QColor(255, 196, 0, max(a, 200)), 2.5))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QPointF(x, y), r + 6, r + 6)
+        if self.show_labels and (self.zoom >= 8 or sel or mine):
             f = QFont(self.font().family(), 8)
             f.setBold(True)
             p.setFont(f)
@@ -400,10 +406,16 @@ class TileMap(QWidget):
             wtxt = fm.horizontalAdvance(text) + 8
             box = QRectF(x + r + 4, y - 8, wtxt, 16)
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(8, 14, 20, int(a * 0.8)))
+            p.setBrush(QColor(90, 64, 0, max(int(a * 0.9), 180)) if mine else QColor(8, 14, 20, int(a * 0.8)))
             p.drawRoundedRect(box, 3, 3)
-            p.setPen(QColor(230, 240, 245, a))
+            p.setPen(QColor(255, 226, 120, max(a, 200)) if mine else QColor(230, 240, 245, a))
             p.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
+
+    def _is_mine(self, st):
+        if not self.mine:
+            return False
+        from .aprs import base_call
+        return base_call(st.key) in self.mine or base_call(getattr(st, "src", "") or "") in self.mine
 
     def _bubble(self, p, st, now):
         x, y = self.to_screen(st.lat, st.lon)

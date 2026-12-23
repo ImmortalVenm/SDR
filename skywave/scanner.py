@@ -69,6 +69,10 @@ class Scanner:
         self.hit = None
         self.sweeps = 0
         self._last_idx = -1               # channel index (within the window) of the last stop
+        self.overload_hold = 0.5          # s to keep ignoring signals after the last overloaded frame
+        self.overload_frames = 0
+        self._t_overload = -1e9
+        self._t_ovl_msg = -1e9
 
     # ------------------------------------------------------------------
     @staticmethod
@@ -311,6 +315,24 @@ class Scanner:
 
         if self.held and self.state != "hold":
             return                        # paused while searching: stay put
+        if fr.get("overload"):
+            self._t_overload = now
+        overloaded = now - self._t_overload < self.overload_hold
+        if self.state == "search" and overloaded:
+            # a very strong signal (often a handheld right next to the antenna) swamps the dongle
+            # and phantom signals appear all over the window: don't stop on any of them
+            self.overload_frames += 1
+            if now - self._t_ovl_msg > 2.0:
+                self._t_ovl_msg = now
+                self._status("⚠ Overload — the dongle is swamped by a very strong signal. "
+                             "Not stopping here; lower the RF gain or move the radio away.")
+            if now - self._t_search > self.dwell and not self.held:
+                if len(self.windows) > 1:
+                    self._next_window()
+                else:
+                    self._last_idx = -1
+                    self._t_search = now
+            return
         if self.state == "search":
             # like a hardware scanner: take the next active channel ABOVE the last stop, so each
             # sweep goes up the band in order instead of jumping to the loudest signal

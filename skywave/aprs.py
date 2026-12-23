@@ -355,3 +355,17 @@ def enc_mic_e(lat, lon, speed_knots=0, course=0, table="/", code=">"):
     se = int(course) % 100
     info = "`" + "".join(chr(v) for v in (b1, m + 28, h + 28, sp + 28, dc + 28, se + 28)) + code + table
     return dest, info
+
+
+def base_call(call: str) -> str:
+    """'KN6GWB-9', 'KN6GWB B' (D-STAR module), 'kn6gwb/p' -> 'KN6GWB'."""
+    return re.split(r"[-\s/]", (call or "").strip().upper(), maxsplit=1)[0]
+
+
+def parse_callsigns(text: str) -> set:
+    """'KN6GWB, wsln761' -> {'KN6GWB', 'WSLN761'} (base calls; SSIDs and modules ignored)."""
+    return {base_call(c) for c in re.split(r"[,;\s]+", text or "") if base_call(c)}
+
+
+def is_mine(call: str, mine: set) -> bool:
+    return bool(mine) and base_call(call) in mine

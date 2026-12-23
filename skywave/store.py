@@ -79,7 +79,8 @@ def default_bookmarks():
                                          ("Marine Ch 9 Boater Calling", 156.450e6),
                                          ("Marine Ch 13 Bridge-to-Bridge", 156.650e6),
                                          ("Marine Ch 22A Coast Guard", 157.100e6)])
-    bms += _bm("Ham", "NFM", 12.5e3, [("2 m National Simplex Calling", 146.520e6),
+    # 2 m / 70 cm FM: 5 kHz deviation, about 16 kHz wide
+    bms += _bm("Ham", "NFM", 16e3, [("2 m National Simplex Calling", 146.520e6),
                                       ("APRS (US)", 144.390e6),
                                       ("ISS Voice Downlink", 145.800e6),
                                       ("1.25 m Calling", 223.500e6),
@@ -180,6 +181,8 @@ DEFAULT_SETTINGS = {
     "scan_dwell_ms": 150,
     "scan_hang_s": 2.0,
     "scan_autorec": False,
+    "scan_tune_step": False,
+    "my_callsigns": "",
     "geometry": None,
 }
 
@@ -193,6 +196,14 @@ def load_settings():
         if isinstance(mem, dict) and abs(float(mem.get("bw", 0)) - 12.5e3) < 1:
             mem["bw"] = 20e3
         s["migrated_gmrs_bw"] = True
+    # 1.9.0: 2 m and 70 cm FM ham signals are about 16 kHz wide (5 kHz deviation); move a
+    # remembered 12.5 kHz up once. Anything else you chose by hand is left alone.
+    if not s.get("migrated_ham_bw"):
+        for band in ("2 m Ham", "70 cm Ham"):
+            mem = (s.get("band_memory") or {}).get(band)
+            if isinstance(mem, dict) and mem.get("mode", "NFM") == "NFM" and abs(float(mem.get("bw", 0)) - 12.5e3) < 1:
+                mem["bw"] = 16e3
+        s["migrated_ham_bw"] = True
     return s
 
 
