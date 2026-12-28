@@ -135,6 +135,15 @@ class MainWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
+        # RF gain / overload state (set up before the controls that use it)
+        self._autogain = None             # skywave.autogain.AutoGain while Auto is ticked
+        self._manual_idx = 0              # your own slider position, kept while Auto runs
+        self._auto_db = 28.0              # where Auto starts (where it settled last time)
+        self._ovl_t = -1e9                # last overloaded frame (monotonic s)
+        self._ovl_clip = 0.0
+        self._ovl_active = False
+        self._gain_log_timer = QTimer(self, singleShot=True, interval=1500)
+        self._gain_log_timer.timeout.connect(self._log_manual_gain)
         self.setWindowTitle(f"Skywave SDR {__version__}")
         self.setWindowIcon(QIcon(os.path.join(RESOURCES, "skywave.png")))
         self.s = store.load_settings()
@@ -291,7 +300,9 @@ class MainWindow(QMainWindow):
         r2 = QHBoxLayout()
         r2.addWidget(QLabel("RF Gain"))
         self.gain_auto = QCheckBox("Auto")
-        self.gain_auto.toggled.connect(self._gain_changed)
+        self.gain_auto.setToolTip("Skywave sets the gain: just below the point where the strongest signal\n"
+                                  "clips the dongle. Untick to go back to your own setting.")
+        self.gain_auto.toggled.connect(self._gain_auto_toggled)
         r2.addWidget(self.gain_auto)
         self.gain_slider = QSlider(Qt.Orientation.Horizontal, minimum=0, maximum=len(R820T_GAINS) - 1)
         self.gain_slider.setMinimumWidth(80)
@@ -1445,13 +1456,23 @@ class MainWindow(QMainWindow):
     def _build_decode_tab(self):
         w = QWidget()
         v = QVBoxLayout(w)
+        intro = QLabel("Decoders read the <b>digital data</b> some signals carry — not voice. Pick one in a VFO's "
+                       "<b>Decoder</b> box (Radio controls) and tune a frequency that carries that data: "
+                       "APRS positions (144.390 MHz in North America) for the Map, weather alerts (NOAA "
+                       "Weather Radio, 162.40–162.55 MHz) or D-STAR callsigns and messages. Plain FM voice, "
+                       "including GMRS and FRS radios, has no data to decode.")
+        intro.setWordWrap(True)
+        intro.setObjectName("dim")
+        v.addWidget(intro)
         v.addWidget(self._build_alerts_group())
         mc = QHBoxLayout()
         mc.addWidget(QLabel("My callsigns"))
         self.my_calls_edit = QLineEdit()
-        self.my_calls_edit.setPlaceholderText("e.g. KN6GWB, WSLN761 — shown in gold on the map and in the lists")
+        self.my_calls_edit.setPlaceholderText("e.g. N0CALL — your ham callsign, shown in gold on the map and in the lists")
         self.my_calls_edit.setToolTip("Your own calls, separated by commas. -SSIDs and D-STAR modules count too\n"
-                                      "(KN6GWB matches KN6GWB-9 and KN6GWB B).")
+                                      "(N0CALL matches N0CALL-9 and \"N0CALL B\").\n"
+                                      "Only digital signals carry callsigns (APRS, D-STAR). FM voice — including\n"
+                                      "GMRS and FRS radios — doesn't, so a GMRS call will never show up here.")
         self.my_calls_edit.editingFinished.connect(self._set_my_calls)
         mc.addWidget(self.my_calls_edit, 1)
         v.addLayout(mc)
@@ -1667,10 +1688,16 @@ class MainWindow(QMainWindow):
         if not self.engine.audio.available:
             return ("dev", "⚠ No sound device is open — pick one in Radio → Audio output.", "Open Radio tab",
                     lambda: self._show_side_tab("Radio"))
-        if time.monotonic() - getattr(self, "_ovl_t", -1e9) < 3.0:
-            return ("overload", "⚠ Overload: a very strong signal (a radio right next to the antenna?) is "
-                    "swamping the dongle — phantom signals appear. Lower the RF gain or move the radio away.",
-                    "Lower RF gain", self._lower_gain)
+        if time.monotonic() - self._ovl_t < 3.0:
+            pct = self._ovl_clip * 100
+            if self._at_gain_floor():
+                return ("overload", f"⚠ Still overloaded at the lowest gain ({pct:.1f}% of samples clipped): "
+                        "a signal here is extremely strong. A broadcast-FM stop filter (88–108 MHz), a "
+                        "shorter antenna or moving the antenna away from the transmitter helps.", None, None)
+            if not self._autogain:
+                return ("overload", f"⚠ Overload: {pct:.1f}% of samples clipped — a very strong signal is "
+                        "swamping the dongle, so phantom signals can appear. Lower the RF gain, or tick Auto.",
+                        "Lower RF gain", self._lower_gain)
         if self.mute_btn.isChecked():
             return ("mute", "🔇 All sound is muted. (The M key turns Mute on and off.)", "Unmute",
                     lambda: self.mute_btn.setChecked(False))
@@ -1708,7 +1735,9 @@ class MainWindow(QMainWindow):
             self._hint_tone_t = time.monotonic()
         self._hint_key, self._hint_fix = key, fix
         self.hint_lbl.setText(text)
-        self.hint_btn.setText(btn)
+        self.hint_btn.setVisible(bool(btn))
+        if btn:
+            self.hint_btn.setText(btn)
         self.hint_bar.setProperty("warn", "true" if key in ("mute", "vfomute", "vol", "tone", "dev", "overload") else "false")
         self.hint_bar.style().unpolish(self.hint_bar)
         self.hint_bar.style().polish(self.hint_bar)
@@ -2083,12 +2112,17 @@ class MainWindow(QMainWindow):
         self.alert_counties.setText(s.get("alert_counties", ""))
         self.alert_tests.setChecked(bool(s.get("alert_tests", False)))
         self.alert_sound.setChecked(bool(s.get("alert_beep", True)))
-        self.gain_auto.setChecked(s["gain"] is None)
-        if s["gain"] is not None:
-            self.gain_slider.setValue(min(range(len(R820T_GAINS)), key=lambda k: abs(R820T_GAINS[k] - s["gain"])))
-        else:
-            self.gain_slider.setValue(len(R820T_GAINS) - 6)
-        self._gain_changed()
+        # "gain" is your manual setting in dB (None in settings from before 1.9.1 = Auto was on)
+        auto = bool(s.get("gain_auto", s.get("gain") is None))
+        self._manual_idx = self._gain_index(s["gain"] if s.get("gain") is not None else 28.0)
+        self._auto_db = float(s.get("gain_auto_db", 28.0))
+        self.gain_slider.blockSignals(True)
+        self.gain_slider.setValue(self._manual_idx)
+        self.gain_slider.blockSignals(False)
+        self.gain_auto.blockSignals(True)
+        self.gain_auto.setChecked(auto)
+        self.gain_auto.blockSignals(False)
+        self._gain_auto_toggled(auto, log_it=False)
         self.vol_slider.setValue(int(s["volume"]))
         self.sq_slider.setValue(int(s["squelch"]))
         self.fft_combo.setCurrentIndex(max(self.fft_combo.findData(int(s["fft_size"])), 0))
@@ -2186,7 +2220,9 @@ class MainWindow(QMainWindow):
             sample_rate=self.rate_combo.currentData(), ppm=self.ppm.value(), bias_tee=self.bias_cb.isChecked(),
             alert_counties=self.alert_counties.text(), alert_tests=self.alert_tests.isChecked(),
             alert_beep=self.alert_sound.isChecked(),
-            gain=None if self.gain_auto.isChecked() else R820T_GAINS[self.gain_slider.value()],
+            gain=self._gains_list()[min(self._manual_idx, len(self._gains_list()) - 1)],
+            gain_auto=self.gain_auto.isChecked(),
+            gain_auto_db=(self._gains_list()[self._autogain.idx] if self._autogain else self._auto_db),
             vfo=self._first().freq, mode=self._first().mode, bw=self._first().bw, step=self.step,
             volume=self.vol_slider.value(), squelch=self._first().squelch, fft_size=self.fft_combo.currentData(),
             fft_avg=self.avg_slider.value() / 100, db_min=self.db_min.value(), db_max=self.db_max.value(),
@@ -2265,7 +2301,7 @@ class MainWindow(QMainWindow):
             src = self._make_source()
             if src.tunable:
                 self.engine.fs = self.rate_combo.currentData()
-            src.gain = None if self.gain_auto.isChecked() else R820T_GAINS[self.gain_slider.value()]
+            src.gain = self._gains_list()[min(self.gain_slider.value(), len(self._gains_list()) - 1)]
             src.ppm = self.ppm.value()
             src.bias_tee = self.bias_cb.isChecked()
             self.engine.vfo = self.vfo
@@ -2332,35 +2368,91 @@ class MainWindow(QMainWindow):
         elif drv is not None and box.clickedButton() is drv:
             QDesktopServices.openUrl(QUrl("https://zadig.akeo.ie/"))
 
+    def _gains_list(self):
+        return getattr(self, "_gains", None) or R820T_GAINS
+
+    def _gain_index(self, db):
+        g = self._gains_list()
+        return min(range(len(g)), key=lambda k: abs(g[k] - float(db)))
+
     def _populate_gains(self, gains):
+        old = self._gains_list()
+        manual_db = old[min(getattr(self, "_manual_idx", 0), len(old) - 1)]
         self._gains = list(gains) or R820T_GAINS
-        cur = self.gain_slider.value()
+        self._manual_idx = self._gain_index(manual_db)
         self.gain_slider.blockSignals(True)
         self.gain_slider.setMaximum(len(self._gains) - 1)
-        self.gain_slider.setValue(min(cur, len(self._gains) - 1))
         self.gain_slider.blockSignals(False)
-        self._gain_changed()
+        if self._autogain:
+            self._auto_db = old[min(self._autogain.idx, len(old) - 1)]
+        self._gain_auto_toggled(self.gain_auto.isChecked(), log_it=False)
 
-    def _gain_changed(self, *_):
-        gains = getattr(self, "_gains", R820T_GAINS)
-        auto = self.gain_auto.isChecked()
-        self.gain_slider.setEnabled(not auto)
-        g = None if auto else gains[min(self.gain_slider.value(), len(gains) - 1)]
-        self.gain_lbl.setText("auto" if g is None else f"{g:.1f} dB")
-        self.meter.rf_gain = 40.0 if g is None else float(g)
+    def _gain_auto_toggled(self, on, log_it=True):
+        """Auto on: Skywave's own gain control takes over the slider (it moves by itself).
+        Auto off: back to your own last setting."""
+        from .autogain import AutoGain
+        gains = self._gains_list()
+        self.gain_slider.setEnabled(not on)
+        if on:
+            self._autogain = AutoGain(gains, self._gain_index(getattr(self, "_auto_db", 28.0)))
+            idx = self._autogain.idx
+        else:
+            if self._autogain:
+                self._auto_db = gains[self._autogain.idx]
+            self._autogain = None
+            idx = min(self._manual_idx, len(gains) - 1)
+        self._apply_gain_idx(idx)
+        if log_it:
+            log.info("RF gain: %s", f"Auto (starting at {gains[idx]:.1f} dB)" if on else f"manual {gains[idx]:.1f} dB")
+
+    def _apply_gain_idx(self, idx):
+        gains = self._gains_list()
+        idx = max(0, min(int(idx), len(gains) - 1))
+        self.gain_slider.blockSignals(True)
+        self.gain_slider.setValue(idx)
+        self.gain_slider.blockSignals(False)
+        g = float(gains[idx])
+        self.gain_lbl.setText(f"auto {g:.1f} dB" if self._autogain else f"{g:.1f} dB")
+        self.meter.rf_gain = g
         self.engine.set_gain(g)
 
+    def _gain_changed(self, *_):
+        """You moved the slider (only possible with Auto off)."""
+        if self._autogain:
+            return
+        self._manual_idx = self.gain_slider.value()
+        self._apply_gain_idx(self._manual_idx)
+        self._gain_log_timer.start()
+
+    def _log_manual_gain(self):
+        if not self._autogain:
+            log.info("RF gain: manual %.1f dB", self._gains_list()[self._manual_idx])
+
+    def _auto_gain_step(self, fr, now):
+        """Called for every spectrum frame: let Auto react to clipping and peak level."""
+        ag = self._autogain
+        src = self.engine.source
+        if ag is None or not isinstance(src, (RtlSdrSource, RtlTcpSource)):
+            return
+        new = ag.update(now, float(fr.get("clip", 0.0)), float(fr.get("peak", 0.0)))
+        if new is not None:
+            self._apply_gain_idx(new)
+            log.info("Auto gain: %.1f dB (clipped %.2f%%, peak %.0f%%)", self._gains_list()[new],
+                     fr.get("clip", 0.0) * 100, fr.get("peak", 0.0) * 100)
+
+    def _at_gain_floor(self):
+        if self._autogain:
+            return self._autogain.clipping_at_floor
+        return self.gain_slider.value() == 0
+
     def _lower_gain(self):
-        """Hint-bar fix for overload: manual gain, about 10 dB lower (20 dB if it was on auto)."""
-        gains = getattr(self, "_gains", R820T_GAINS)
-        if self.gain_auto.isChecked():
-            self.gain_auto.setChecked(False)
-            idx = min(range(len(gains)), key=lambda k: abs(gains[k] - 20.0))
-        else:
-            cur = gains[min(self.gain_slider.value(), len(gains) - 1)]
-            idx = max([k for k in range(len(gains)) if gains[k] <= cur - 10] or [0])
-        self.gain_slider.setValue(idx)
-        self._gain_changed()
+        """Hint-bar fix for overload (Auto off): about 10 dB less."""
+        gains = self._gains_list()
+        if self._autogain:
+            return
+        cur = gains[min(self.gain_slider.value(), len(gains) - 1)]
+        idx = max([k for k in range(len(gains)) if gains[k] <= cur - 10] or [0])
+        self.gain_slider.setValue(idx)              # -> _gain_changed
         self._ovl_t = -1e9                       # give the new gain a chance before warning again
         self.statusBar().showMessage(f"RF gain lowered to {gains[idx]:.1f} dB", 5000)
 
@@ -2751,8 +2843,19 @@ class MainWindow(QMainWindow):
         # the scanner sees every frame, even when the display drops some to keep up, so a short
         # dwell on a busy or slow PC still gets enough looks at each window
         self.scanner.on_frame(fr)
+        now = time.monotonic()
         if fr.get("overload"):
-            self._ovl_t = time.monotonic()
+            clip = float(fr.get("clip", 0.0))
+            self._ovl_clip = clip if now - self._ovl_t > 3.0 else 0.8 * self._ovl_clip + 0.2 * clip
+            self._ovl_t = now
+            if not self._ovl_active:
+                self._ovl_active = True
+                log.warning("overload: %.2f%% of samples clipped at %s, centre %.4f MHz",
+                            clip * 100, self.gain_lbl.text(), fr.get("center", 0) / 1e6)
+        elif self._ovl_active and now - self._ovl_t > 3.0:
+            self._ovl_active = False
+            log.info("overload cleared (%s)", self.gain_lbl.text())
+        self._auto_gain_step(fr, now)
         if self._pending_frame is not None:
             self.frames_dropped = getattr(self, "frames_dropped", 0) + 1
         self._pending_frame = fr
@@ -2817,7 +2920,7 @@ class MainWindow(QMainWindow):
                 f"DSP {fr['load']*100:.0f}% · audio buffer {fr['latency']:.0f} ms"
                 + (f" · {fr['src_status']}" if fr.get("src_status") else "")
                 + (f" · dropped {fr['dropped']}" if fr["dropped"] else "")
-                + (" · ⚠ OVERLOAD" if fr.get("overload") else "")
+                + (f" · ⚠ OVERLOAD {fr.get('clip', 0) * 100:.1f}%" if fr.get("overload") else "")
                 + ("" if self.engine.audio.available else " · ⚠ no audio output (Radio tab)"))
 
     # ================================================================ bookmarks
@@ -3726,8 +3829,10 @@ def _selftest(app):
     def finish():
         res["packets"] = len(w.packets)
         res["map_stations"] = len(w.map.stations)
+        from .realtime import STATUS
+        res["priority"] = STATUS["priority"]
         ok = (res["frames"] > 50 and "SKYWAVE" in res.get("rds", "") and res["packets"] >= 1
-              and res["map_stations"] >= 1)
+              and res["map_stations"] >= 1 and (sys.platform != "win32" or STATUS["priority"] is True))
         print(f"SELFTEST {'PASS' if ok else 'FAIL'}: {res}", flush=True)
         w.close()
         app.exit(0 if ok else 1)

@@ -114,7 +114,7 @@ src.close(); srv.close()
 srv = FakeRtlTcp(speed=0.7)
 src = RtlTcpSource("127.0.0.1", srv.port); src.sample_rate = 240_000
 src.open()
-n, warns, err = drain(src, 12.0)
+n, warns, err = drain(src, 20.0)        # warning needs ~2 s to fall below 92 % + 5 s; slow CI needs room
 assert any("can't keep up" in w and "1.024 Msps" in w for w in warns), (warns, src.rx_ratio)
 print(f"5. slow link warning OK (receiving {src.rx_ratio*100:.0f}%)")
 src.close(); srv.close()

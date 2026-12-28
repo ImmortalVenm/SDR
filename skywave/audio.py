@@ -61,10 +61,10 @@ class AudioSink:
         self._primed = False
         self._rs_pos = 0.0               # resampler phase
         self._rs_last = np.zeros(2, np.float32)
-        self._last_reopen = 0.0
+        self._last_reopen = -1e9
         self._callbacks = 0
-        self._last_underrun = 0.0
-        self._last_shrink = 0.0
+        self._last_underrun = -1e9
+        self._last_shrink = -1e9
         self._tone = None
         self.open(device)
 

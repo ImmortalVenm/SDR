@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.9.1 — 2026-12-28
+**Changed**
+- **Auto gain is now Skywave's own.** The dongle's built-in gain control is made for TV signals and often left the gain too high, so strong signals (like local FM broadcast stations) overloaded it. Auto now chooses the gain itself:
+  - it steps the gain down as soon as samples clip;
+  - it slowly steps back up while peaks stay well below the limit (never above 42.1 dB);
+  - the slider moves to show where it is, and the gain reads "auto 28.0 dB";
+  - each new start begins where it settled last time.
+  Auto only acts on a real dongle (RTL-SDR or rtl_tcp), not the simulator or recordings.
+- **Unticking Auto goes back to your own gain setting**, not to the slider's last position.
+- **Clearer overload warnings.**
+  - The warning says how much is clipped (for example "3.4% of samples clipped").
+  - With Auto on, there's no warning: Auto deals with it.
+  - At the lowest gain the warning says it's still overloaded and suggests a broadcast-FM stop filter or a shorter antenna, without a button that can't help.
+- **Decode tab explains what it's for.** Decoders read the digital data some signals carry (APRS, weather alerts, D-STAR), not voice. The My callsigns help now says that FM voice, including GMRS and FRS, carries no callsign.
+
+**Fixed**
+- **Windows: Skywave never got its higher process priority** (since 1.6.0). The log showed "could not apply real-time process settings… OverflowError". The call now passes the process handle correctly, and the Windows build's self-test checks that it works.
+- **rtl_tcp "can't keep up" warning** never appeared in the first two minutes after the computer started. This also made one automatic test fail at random on GitHub's build machines.
+
+**Added**
+- **The log records overload** (when it starts, how much is clipped, at what gain and frequency, and when it clears) and **every gain change**, so "Report a bug…" shows them. The report also shows whether the gain is on Auto.
+
+
 ## 1.9.0 — 2026-12-23
 **Added**
 - **Overload warning.** A very strong signal, such as a handheld transmitting right next to the antenna, swamps the dongle and makes phantom signals appear on other frequencies. Skywave now spots this (too many samples at the limit of the dongle's 8-bit converter) and:

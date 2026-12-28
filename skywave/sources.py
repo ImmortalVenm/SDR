@@ -322,7 +322,7 @@ class RtlTcpSource(Source):
         self._rx_t0 = time.monotonic()
         self.rx_ratio = 1.0          # share of the expected data rate actually arriving (5 s average)
         self._slow_since = None
-        self._warned_slow = 0.0
+        self._warned_slow = -1e9         # monotonic() counts from boot: 0 would mean "warned at boot"
 
     # ---------------------------------------------------------------- connection
     def _connect(self, timeout=5):
