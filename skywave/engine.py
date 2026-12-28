@@ -98,6 +98,7 @@ class Engine(QObject):
         self.fps = 30
         self.load = 0.0
         self._clip = 0.0                  # share of clipped samples since the last frame
+        self._peak = 0.0                  # largest |I| or |Q| since the last frame (0..1)
         self.audio_rec = WavRecorder()
         self.iq_rec = WavRecorder()
         self.rec_gate = True
@@ -451,6 +452,7 @@ class Engine(QObject):
             if len(sub):
                 pk = np.maximum(np.abs(sub.real), np.abs(sub.imag))
                 self._clip = max(self._clip, float(np.count_nonzero(pk > CLIP_LEVEL)) / len(sub))
+                self._peak = max(self._peak, float(pk.max()))
             iq = iq - iq.mean()  # DC offset removal (kills the RTL centre spike's DC part)
             if self.iq_rec.active:
                 self.iq_rec.write_iq(iq)
@@ -592,6 +594,7 @@ class Engine(QObject):
             rec_iq=self.iq_rec.seconds if self.iq_rec.active else None,
             rec_iq_mb=self.iq_rec.total_bytes / 1e6 if self.iq_rec.active else 0.0,
             rec_iq_part=self.iq_rec.part if self.iq_rec.active else 0,
-            clip=self._clip, overload=self._clip > OVERLOAD_SHARE,
+            clip=self._clip, overload=self._clip > OVERLOAD_SHARE, peak=self._peak,
         ))
         self._clip = 0.0
+        self._peak = 0.0

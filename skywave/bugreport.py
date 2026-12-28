@@ -63,13 +63,15 @@ def build_report(win) -> str:
         "## Radio",
         f"Source: {src.name if src else 'stopped'}" + (f" — {g(lambda: src.status())}" if src else ""),
         f"Sample rate: {eng.fs / 1e6:.3f} Msps · centre {eng.center / 1e6:.4f} MHz",
-        f"RF gain: {g(lambda: win.gain_lbl.text())} · PPM {g(lambda: win.ppm.value())}",
+        f"RF gain: {g(lambda: win.gain_lbl.text())} ({'Auto' if g(lambda: win.gain_auto.isChecked()) is True else 'manual'})"
+        f" · PPM {g(lambda: win.ppm.value())}",
         f"Tuned: {win.vfo / 1e6:.4f} MHz {win.mode} · bandwidth {win.bw[win.mode] / 1e3:.1f} kHz · "
         f"step {win.step[win.mode] / 1e3:g} kHz",
         f"VFOs: {len(getattr(win, 'vfo_list', {}))} · decoder on active VFO: {g(lambda: win.av.decoder)}",
         f"DSP load {eng.load * 100:.0f}% · audio buffer {g(lambda: f'{eng.audio.latency_ms:.0f}')} ms · "
         f"audio device open: {g(lambda: eng.audio.available)}",
-        f"Last overload: {g(lambda: _ago(win._ovl_t), 'never')}",
+        f"Last overload: {g(lambda: _ago(win._ovl_t), 'never')}"
+        + (f" ({win._ovl_clip * 100:.1f}% of samples clipped)" if getattr(win, "_ovl_t", -1) > 0 else ""),
         "",
         "## Scanner",
         f"Active: {win.scanner.active} · paused: {win.scanner.paused} · state {win.scanner.state}",
@@ -97,6 +99,8 @@ def _safe(f, d):
 
 def _ago(t):
     if not t:
+        return None
+    if t < 0:
         return None
     s = time.monotonic() - t
     return f"{s:.0f} s ago" if s < 120 else f"{s / 60:.0f} min ago"

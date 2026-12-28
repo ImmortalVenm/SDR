@@ -52,21 +52,20 @@ a = w.engine.audio
 a.available, a.check, a.open = True, (lambda: None), (lambda *x, **k: True)
 pump(0.8)
 
-# --- 2. overload: hint bar, status line, Lower RF gain
-w.gain_auto.setChecked(True)
+# --- 2. overload: hint bar, status line, Lower RF gain (Auto off)
+w.gain_auto.setChecked(False)
+w.gain_slider.setValue(w.gain_slider.maximum())
 fr = dict(w._pending_frame or {})
-w._frame_in(dict(fr, overload=True, clip=0.01) if fr else {"overload": True})
+w._frame_in(dict(fr, overload=True, clip=0.01))
 w._update_hint()
-assert w._hint_key == "overload" and "Overload" in w.hint_lbl.text(), w._hint_key
+assert w._hint_key == "overload" and "1.0% of samples clipped" in w.hint_lbl.text(), w.hint_lbl.text()
+before = float(w.gain_lbl.text().split()[0])
 w.hint_btn.click()
-assert not w.gain_auto.isChecked() and abs(float(w.gain_lbl.text().split()[0]) - 20) < 2, w.gain_lbl.text()
+after = float(w.gain_lbl.text().split()[0])
+assert after <= before - 9.5, (before, after)
 w._update_hint()
 assert w._hint_key != "overload"
-w._ovl_t = time.monotonic()
-before = float(w.gain_lbl.text().split()[0])
-w._lower_gain()
-assert float(w.gain_lbl.text().split()[0]) <= before - 9.5 or float(w.gain_lbl.text().split()[0]) == 0.0
-print("2. overload: warning in the hint bar; Lower RF gain goes manual ~20 dB, then ~10 dB less")
+print("2. overload: warning shows how much is clipped; Lower RF gain takes ~10 dB off")
 
 # --- 3. scan step for tuning: off leaves your step alone, on sets it
 w.scan_preset.setCurrentIndex([p[0] for p in SCAN_PRESETS].index("2 m Ham FM 144.4–148") + 1)
@@ -122,7 +121,8 @@ w._tick_clock()
 assert w.utc_lbl.text().endswith("UTC") and "Local:" in w.utc_lbl.toolTip()
 from skywave.bugreport import build_report
 rep = build_report(w)
-assert "Skywave SDR 1.9.0" in rep and "## Scanner" in rep and "log lines" in rep
+from skywave.version import __version__
+assert f"Skywave SDR {__version__}" in rep and "## Scanner" in rep and "log lines" in rep
 assert "KN6GWB" not in rep.split("## Last")[0], "callsigns are not put in the report"
 print("5. UTC clock in the status bar; bug report builds (no callsigns, no home location)")
 
